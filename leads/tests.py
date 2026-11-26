@@ -133,6 +133,7 @@ class PhoneOutputTests(TestCase):
         self.assertGreaterEqual((cooldown.cooldown_until - timezone.now()).total_seconds(), 85)
 
 
+@override_settings(BUSINESS_DISCOVERY_ENABLED=False)
 class WebDiscoveryTests(TestCase):
     def test_query_strategy_includes_trade_area_phone_and_english_phrasing(self):
         queries = _search_queries(make_job())

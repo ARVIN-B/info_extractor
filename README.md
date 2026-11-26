@@ -1,6 +1,6 @@
 # سامانهٔ استخراج شماره تماس کسب‌وکارها
 
-این پروژه یک اپ Django برای یافتن شماره‌های موبایل عمومی کسب‌وکارهای ایران است. هر جست‌وجو چهار مسیر مستقل را هم‌زمان اجرا می‌کند: MCP نشان، MCP بلد، MCP ایمالز، و جست‌وجوی وب با SearXNG به‌علاوهٔ crawl سایت‌ها با Firecrawl Self-hosted.
+این پروژه یک اپ Django برای یافتن شماره‌های موبایل عمومی کسب‌وکارهای ایران است. هر جست‌وجو چهار مسیر مستقل را هم‌زمان اجرا می‌کند: MCP نشان، MCP بلد، MCP ایمالز، و lane وب. lane وب به‌صورت پیش‌فرض از سرویس Remote Business Discovery با SSE استفاده می‌کند؛ با `BUSINESS_DISCOVERY_ENABLED=False` به مسیر محلی SearXNG و Firecrawl برمی‌گردد.
 
 ## خروجی و شمارش
 
@@ -58,6 +58,8 @@ test -f .env || cp .env.example .env
 
 راهنمای تنظیم SearXNG و Firecrawl Self-hosted در [docs/WEB_SERVICES.md](docs/WEB_SERVICES.md) است. آدرس سرویس‌ها باید از **محیط اجرای Django/Celery** قابل‌دسترسی باشد. اگر سرویس‌ها روی میزبان دیگری‌اند، URL همان میزبان را در `.env` بگذارید. SearXNG یک metasearch است و پوشش آن تابع موتورهای بالادست است.
 
+تنظیم Remote Business Discovery، رویدادهای SSE و تفاوت هدف تعداد وب‌سایت با هدف شمارهٔ موبایل در [docs/BUSINESS_DISCOVERY.md](docs/BUSINESS_DISCOVERY.md) آمده است. در production، متغیرها را برای web و Celery worker یکسان تنظیم کنید.
+
 ## تنظیمات اصلی
 
 در `.env` مقادیر زیر را تنظیم کنید:
@@ -70,6 +72,8 @@ test -f .env || cp .env.example .env
 - `WEB_SEARCH_ENABLED`: فعال/غیرفعال‌کردن lane وب.
 - `WEB_SEARCH_MAX_RESULTS`, `WEB_SEARCH_MAX_DOMAINS`: سقف نتایج و دامنه‌ها.
 - `WEB_CRAWL_MAX_PAGES_PER_DOMAIN`, `WEB_CRAWL_MAX_DEPTH`, `WEB_CRAWL_CONCURRENCY`, `WEB_CRAWL_TIMEOUT`, `WEB_SEARCH_TIMEOUT`: محدودیت منابع وب.
+- `BUSINESS_DISCOVERY_ENABLED`, `BUSINESS_DISCOVERY_BASE_URL`, `BUSINESS_DISCOVERY_API_KEY`: انتخاب و احراز هویت provider وب remote؛ کلید فقط در environment خصوصی قرار بگیرد.
+- `BUSINESS_DISCOVERY_CONNECT_TIMEOUT`, `BUSINESS_DISCOVERY_READ_TIMEOUT`, `BUSINESS_DISCOVERY_MAX_RECONNECTS`: timeout و سقف reconnect SSE.
 - `SEARCH_MAX_CONTACTS`: حداکثر هدف مجاز هر جست‌وجو.
 - `ENABLED_MCP_SOURCES`: فقط `neshan,balad,emalls` پذیرفته می‌شود.
 - `REDIS_URL` و `CELERY_BROKER_URL`: آدرس Redis و broker صف.

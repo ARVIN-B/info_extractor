@@ -384,6 +384,15 @@ def _remember_searxng_rate_limit(error):
 
 
 def run_web_lane(job: SearchJob, execution: SourceExecution) -> int:
+    """Keep one web lane and select exactly one configured provider."""
+    if settings.BUSINESS_DISCOVERY_ENABLED:
+        from .business_discovery import run_business_discovery_lane
+
+        return run_business_discovery_lane(job, execution)
+    return _run_local_web_lane(job, execution)
+
+
+def _run_local_web_lane(job: SearchJob, execution: SourceExecution) -> int:
     execution.status = SourceExecution.Status.RUNNING
     execution.started_at = execution.last_attempt_at = timezone.now()
     execution.save(update_fields=["status", "started_at", "last_attempt_at"])
