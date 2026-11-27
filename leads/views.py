@@ -93,6 +93,7 @@ def job_detail(request, job_id):
                        if isinstance(item.diagnostics, dict) else 0),
         "errors": item.error_count,
         "message": item.error_details,
+        "cooldown_until": item.cooldown_until,
     } for item in executions]
     return render(request, "leads/job_detail.html", {
         "job": job,
@@ -103,6 +104,7 @@ def job_detail(request, job_id):
         "filters": {"source": source},
         "found_count": job.contacts.count(),
         "progress_percent": min(100, int(job.contacts.count() * 100 / max(1, job.requested_phone_count))),
+        "resume_after": job.resume_after,
     })
 
 

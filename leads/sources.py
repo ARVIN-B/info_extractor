@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import math
+import random
 import re
 from pathlib import Path
 
@@ -15,7 +16,8 @@ from django.utils import timezone
 from redis import Redis
 
 from .adapters import SOURCE_ADAPTERS, _records as _adapter_records, _with_phone_filter
-from .mcp_client import MCPBudgetExhausted, MCPSourceError, SOURCE_REGISTRY, source_session
+from .aggregation import persist_job_contact, serialized_job_write
+from .mcp_client import MCPSourceError, SOURCE_REGISTRY, source_session
 from .models import BusinessLead, BusinessPhone, BusinessPhoneEvidence, JobContact, LeadEvidence, SearchJob, SourceExecution, SourcePlaceDetailCache, SourceRateLimit, SourceToolCall, SuppressedPhone
 from .normalization import extract_iranian_mobiles, has_iranian_mobile, normalize_iranian_mobile, normalize_phone, normalize_text, normalize_website, phone_is_valid, short_business_description
 
@@ -425,6 +427,7 @@ def _find_match(job, source, record_id, data):
     return None
 
 
+@serialized_job_write
 @transaction.atomic
 def save_lead(job, source, search_record, detail, return_created=False):
     record_id = _first(search_record, "_source_id", "id", "place_id", "token", "shop_id", "seller_id", "seller_code", "vendor_id", "company_id", "national_id") or _first(detail if isinstance(detail, dict) else {}, "id", "place_id", "token", "shop_id", "seller_id", "seller_code", "vendor_id", "company_id", "national_id")
@@ -529,11 +532,8 @@ def save_lead(job, source, search_record, detail, return_created=False):
         normalized = normalize_iranian_mobile(candidate.raw_value)
         if not normalized:
             continue
-        contact_job = SearchJob.objects.select_for_update().get(pk=job.pk)
-        _contact, contact_created = JobContact.objects.get_or_create(
-            search_job=contact_job,
-            normalized_number="0" + normalized[3:],
-            defaults={
+        _contact, contact_created = persist_job_contact(
+            job, normalized, source_name=source, defaults={
                 "source_name": source, "business_name": fields["name"][:255],
                 "website": website, "address": fields["address"],
                 "description": short_business_description(fields["description"]), "evidence_url": source_url,
@@ -740,6 +740,19 @@ def _remember_source_rate_limit(source, error):
     return state.cooldown_until
 
 
+def _apply_fallback_cooldown(execution, error):
+    if error.retry_after_seconds or error.error_type in {"daily_quota_exceeded", "monthly_quota_exceeded"}:
+        return
+    ceiling = min(
+        1800,
+        max(1, settings.SOURCE_RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS)
+        * (2 ** min(execution.retry_count, 10)),
+    )
+    error.retry_after_seconds = max(
+        1, int(ceiling + random.uniform(0, max(0, settings.SOURCE_RATE_LIMIT_JITTER)))
+    )
+
+
 def get_source_query_variants(trade_name, source, expansion=None):
     """Add source-specific nearby searches instead of excluding a catalog source."""
     query = normalize_text(trade_name)
@@ -935,17 +948,9 @@ async def _search_source(source, job, execution):
             raise SearchTargetReached
         try:
             result = await client.call(tool_name, arguments)
-        except MCPBudgetExhausted as exc:
-            execution.request_count = initial_request_count + client.request_count
-            execution.truncated = True
-            await sync_to_async(execution.save, thread_sensitive=True)(update_fields=["request_count", "truncated"])
-            await sync_to_async(SourceToolCall.objects.create, thread_sensitive=True)(
-                source_execution=execution, tool_name=tool_name, error_type=exc.error_type,
-                error_summary=str(exc)[:500],
-            )
-            raise
         except MCPSourceError as exc:
             if exc.rate_limited:
+                _apply_fallback_cooldown(execution, exc)
                 await sync_to_async(_remember_source_rate_limit, thread_sensitive=True)(source, exc)
             execution.request_count = initial_request_count + client.request_count
             await sync_to_async(execution.save, thread_sensitive=True)(update_fields=["request_count"])
@@ -1015,12 +1020,18 @@ async def _search_source(source, job, execution):
                 if variant not in execution.query_variants:
                     execution.query_variants = [*execution.query_variants, variant]
                     await sync_to_async(execution.save, thread_sensitive=True)(update_fields=["query_variants"])
+                # Save the request cursor before dispatch; a 429 on the search
+                # call itself must replay this exact area and query variant.
+                execution.checkpoint = {"kind": "map", "area_index": area_index,
+                                         "variant_index": variant_index, "record_offset": 0}
+                await sync_to_async(execution.save, thread_sensitive=True)(update_fields=["checkpoint"])
                 result = await invoke(client, search_tool, args)
                 execution.request_count = initial_request_count + client.request_count
                 execution.result_count += len(_records(result.data))
                 await sync_to_async(execution.save, thread_sensitive=True)(update_fields=["request_count", "result_count"])
                 records = _records(result.data)
                 resume_offset = None
+                rate_limited_record_index = None
                 for record_index, record in enumerate(records):
                     if area_index == first_area and variant_index == first_variant and record_index < record_offset:
                         continue
@@ -1055,6 +1066,7 @@ async def _search_source(source, job, execution):
                                 await sync_to_async(_store_source_detail, thread_sensitive=True)(source, identifier, {}, cache_empty=True)
                             elif exc.rate_limited:
                                 detail_rate_limited = True
+                                rate_limited_record_index = record_index
                                 cooldown_until = await sync_to_async(_remember_source_rate_limit, thread_sensitive=True)(source, exc)
                                 execution.error_type = exc.error_type if exc.error_type.endswith("quota_exceeded") else "long_cooldown" if exc.retry_after_seconds and exc.retry_after_seconds >= settings.SOURCE_RATE_LIMIT_LONG_THRESHOLD_SECONDS else "rate_limit"
                                 execution.cooldown_until = cooldown_until
@@ -1086,7 +1098,12 @@ async def _search_source(source, job, execution):
                     await sync_to_async(execution.save, thread_sensitive=True)(update_fields=["checkpoint", "status", "completed_at"])
                     return saved
                 if detail_rate_limited:
-                    execution.checkpoint = {"kind": "map", "area_index": area_index, "variant_index": variant_index, "record_offset": len(records)}
+                    pending_record_id = _first(records[rate_limited_record_index] if rate_limited_record_index is not None else {}, "id", "place_id", "token")
+                    execution.checkpoint = {"kind": "map", "area_index": area_index,
+                                            "variant_index": variant_index,
+                                            "record_offset": rate_limited_record_index or 0,
+                                            "pending_operation": "detail",
+                                            "pending_record_id": str(pending_record_id or "")}
                     break
                 next_area, next_variant = area_index, variant_index + 1
                 if next_variant >= len(variants):
@@ -1150,17 +1167,10 @@ def execute_source(source, job, execution):
         execution.error_details = "جست‌وجو به درخواست کاربر لغو شد؛ نتایج جمع‌آوری‌شده حفظ شدند."
         execution.save(update_fields=["status", "completed_at", "error_details", "request_count"])
         return 0
-    except MCPBudgetExhausted as exc:
-        execution.status = SourceExecution.Status.BUDGET_EXHAUSTED
-        execution.error_type = exc.error_type
-        execution.truncated = True
-        execution.completed_at = timezone.now()
-        execution.error_details = str(exc)
-        execution.save(update_fields=["status", "error_type", "truncated", "completed_at", "error_details"])
-        return 0
     except Exception as exc:
         logger.exception("Search source %s failed for job %s", source, job.pk)
-        if isinstance(exc, MCPSourceError) and exc.rate_limited:
+        if isinstance(exc, MCPSourceError) and (exc.rate_limited or exc.retryable):
+            _apply_fallback_cooldown(execution, exc)
             cooldown_until = _remember_source_rate_limit(source, exc)
             execution.cooldown_until = cooldown_until
             execution.error_type = exc.error_type if exc.error_type.endswith("quota_exceeded") else "long_cooldown" if exc.retry_after_seconds and exc.retry_after_seconds >= settings.SOURCE_RATE_LIMIT_LONG_THRESHOLD_SECONDS else "rate_limit"

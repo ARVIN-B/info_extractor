@@ -1,5 +1,7 @@
 import json
 import threading
+from concurrent.futures import Future
+from datetime import timedelta
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -15,12 +17,13 @@ from openpyxl import load_workbook
 from asgiref.sync import async_to_sync
 
 from .adapters import EmallsAdapter, _with_phone_filter
+from .aggregation import persist_job_contact
 from .forms import SearchJobForm
-from .mcp_client import MCPSourceError, SOURCE_REGISTRY
+from .mcp_client import MCPSourceError, SOURCE_REGISTRY, _rate_limit_reset_seconds
 from .models import JobContact, SearchJob, SourceExecution, SourceRateLimit
 from .normalization import extract_iranian_mobiles, normalize_iranian_mobile, normalize_phone
 from .sources import _field_values, execute_source
-from .tasks import run_search_job
+from .tasks import recover_stale_search_jobs, run_search_job
 from .web_search import WebServiceError, _normalized_search_url, _public_http_url, _search_queries, crawl_domain, fetch_searxng_page, run_web_lane, search_domains
 
 
@@ -500,6 +503,41 @@ class ParallelJobTests(TransactionTestCase):
         self.assertEqual(job.status, SearchJob.Status.PARTIAL)
         self.assertEqual(result["requested"], 6)
 
+    def test_recoverable_cooldown_keeps_job_running_until_resume(self):
+        job = make_job(requested=6)
+        SourceExecution.objects.bulk_create([SourceExecution(search_job=job, source_name=name) for name in job.selected_sources])
+
+        class InlinePool:
+            def __init__(self, **_kwargs): pass
+            def __enter__(self): return self
+            def __exit__(self, *_args): return False
+            def submit(self, fn, *args):
+                future = Future()
+                try:
+                    future.set_result(fn(*args))
+                except Exception as exc:
+                    future.set_exception(exc)
+                return future
+
+        def set_waiting(_source, _job, execution):
+            execution.status = SourceExecution.Status.LONG_COOLDOWN
+            execution.cooldown_until = timezone.now() + timedelta(hours=2)
+            execution.save(update_fields=["status", "cooldown_until"])
+
+        def set_done(_source, _job, execution):
+            execution.status = SourceExecution.Status.COMPLETED
+            execution.save(update_fields=["status"])
+
+        with patch("leads.tasks.ThreadPoolExecutor", InlinePool), \
+             patch("leads.tasks.execute_source", side_effect=lambda source, current, execution:
+                   set_waiting(source, current, execution) if source == "neshan" else set_done(source, current, execution)), \
+             patch("leads.tasks.run_web_lane", side_effect=lambda current, execution: set_done("web", current, execution)):
+            result = run_search_job.run(job.pk)
+        job.refresh_from_db()
+        self.assertEqual(result["status"], SearchJob.Status.RUNNING)
+        self.assertEqual(job.status, SearchJob.Status.RUNNING)
+        self.assertGreater(job.resume_after, timezone.now())
+
     def test_json_and_excel_include_requested_business_contact_fields(self):
         job = make_job(status=SearchJob.Status.COMPLETED)
         JobContact.objects.create(search_job=job, normalized_number="09123456789", source_name="balad", business_name="فروشگاه نمونه", website="https://shop.example", address="نشانی", description="توضیحات")
@@ -527,3 +565,65 @@ class ParallelJobTests(TransactionTestCase):
         job = SearchJob.objects.get(owner=user)
         self.assertEqual(job.requested_phone_count, 25)
         self.assertCountEqual(job.source_executions.values_list("source_name", flat=True), ["neshan", "balad", "emalls", "web"])
+
+
+class ExactTargetTests(TestCase):
+    def test_contact_aggregator_never_exceeds_requested_target_and_keeps_duplicates(self):
+        job = make_job(requested=1)
+        first, created = persist_job_contact(job, "09123456789", source_name="neshan")
+        overflow, overflow_created = persist_job_contact(job, "09123456780", source_name="web")
+        duplicate, duplicate_created = persist_job_contact(job, "+989123456789", source_name="balad")
+        self.assertTrue(created)
+        self.assertIsNone(overflow)
+        self.assertFalse(overflow_created)
+        self.assertEqual(first.pk, duplicate.pk)
+        self.assertFalse(duplicate_created)
+        self.assertEqual(job.contacts.count(), 1)
+
+    def test_due_cooldown_requeues_only_that_lane_and_preserves_its_checkpoint(self):
+        job = make_job(requested=10, status=SearchJob.Status.RUNNING)
+        job.resume_after = timezone.now() - timedelta(seconds=1)
+        job.save(update_fields=["resume_after"])
+        waiting = SourceExecution.objects.create(
+            search_job=job, source_name="neshan", status=SourceExecution.Status.LONG_COOLDOWN,
+            cooldown_until=timezone.now() - timedelta(seconds=1),
+            checkpoint={"kind": "map", "area_index": 2, "variant_index": 4, "record_offset": 7},
+        )
+        completed = SourceExecution.objects.create(search_job=job, source_name="balad", status=SourceExecution.Status.COMPLETED)
+        with patch("leads.tasks.run_search_job.delay", return_value=SimpleNamespace(id="resume-task")) as enqueue:
+            result = recover_stale_search_jobs()
+        job.refresh_from_db()
+        waiting.refresh_from_db()
+        completed.refresh_from_db()
+        self.assertEqual(result["resumed_cooldowns"], 1)
+        self.assertEqual(job.status, SearchJob.Status.QUEUED)
+        self.assertEqual(waiting.status, SourceExecution.Status.QUEUED)
+        self.assertEqual(waiting.checkpoint["record_offset"], 7)
+        self.assertEqual(completed.status, SourceExecution.Status.COMPLETED)
+        enqueue.assert_called_once_with(job.pk)
+
+
+class MCPRateLimitParsingTests(TestCase):
+    def test_numeric_and_iso_reset_timestamps_are_parsed(self):
+        unix = int((timezone.now() + timedelta(minutes=10)).timestamp())
+        self.assertGreaterEqual(_rate_limit_reset_seconds(f"rate limit reset: {unix}"), 590)
+        self.assertGreaterEqual(_rate_limit_reset_seconds("quota reset: 2099-01-01T00:00:00Z"), 1)
+
+    @override_settings(SOURCE_DAILY_QUOTA_COOLDOWN_SECONDS=7200,
+                       SOURCE_MONTHLY_QUOTA_COOLDOWN_SECONDS=86400,
+                       MCP_DISTRIBUTED_SOURCE_LIMITS=False)
+    def test_daily_and_monthly_quotas_use_configured_persistent_cooldowns(self):
+        for source, message, expected in (
+            ("neshan", "daily quota exceeded", 7200),
+            ("balad", "monthly quota exceeded", 86400),
+        ):
+            job = make_job()
+            execution = SourceExecution.objects.create(search_job=job, source_name=source)
+            async def fail(*_args, **_kwargs):
+                raise MCPSourceError(message)
+            with patch("leads.sources._search_source", side_effect=fail):
+                execute_source(source, job, execution)
+            execution.refresh_from_db()
+            self.assertIn(execution.status, {SourceExecution.Status.RATE_LIMITED, SourceExecution.Status.LONG_COOLDOWN})
+            remaining = (execution.cooldown_until - timezone.now()).total_seconds()
+            self.assertGreaterEqual(remaining, expected - 5)

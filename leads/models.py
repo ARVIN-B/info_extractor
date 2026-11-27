@@ -31,6 +31,7 @@ class SearchJob(models.Model):
     celery_task_id = models.CharField(max_length=255, blank=True)
     started_at = models.DateTimeField(null=True, blank=True)
     last_heartbeat_at = models.DateTimeField(null=True, blank=True)
+    resume_after = models.DateTimeField(null=True, blank=True, db_index=True)
     completed_at = models.DateTimeField(null=True, blank=True)
     total_raw_results = models.PositiveIntegerField(default=0)
     total_unique_businesses = models.PositiveIntegerField(default=0)

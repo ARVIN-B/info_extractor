@@ -141,15 +141,17 @@ if CELERY_BROKER_URL.startswith("filesystem://"):
         "control_folder": str(CELERY_CONTROL_DIR),
     }
 CELERY_TASK_TRACK_STARTED = True
-CELERY_TASK_TIME_LIMIT = 900
-CELERY_TASK_SOFT_TIME_LIMIT = 840
+# Search jobs checkpoint and yield workers during provider cooldowns. A fixed
+# task time limit can kill active lanes before a durable pause is recorded.
+CELERY_TASK_TIME_LIMIT = None
+CELERY_TASK_SOFT_TIME_LIMIT = None
 CELERY_TASK_ACKS_LATE = True
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1
 CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 CELERY_BEAT_SCHEDULE = {
-    "recover-stale-search-jobs-every-five-minutes": {
+    "recover-stale-search-jobs-every-30-seconds": {
         "task": "leads.recover_stale_search_jobs",
-        "schedule": 300.0,
+        "schedule": 30.0,
     },
     "purge-expired-source-payloads-daily": {
         "task": "leads.purge_expired_source_payloads",
@@ -203,7 +205,7 @@ SEARCH_QUERY_LLM_MODEL = os.environ.get("SEARCH_QUERY_LLM_MODEL", "")
 SEARCH_QUERY_LLM_TIMEOUT_SECONDS = min(60.0, max(1.0, float(os.environ.get("SEARCH_QUERY_LLM_TIMEOUT_SECONDS", "8"))))
 SEARCH_QUERY_LLM_MAX_TOKENS = min(1024, max(16, int(os.environ.get("SEARCH_QUERY_LLM_MAX_TOKENS", "160"))))
 SEARCH_QUERY_LLM_MAX_RETRIES = min(2, max(0, int(os.environ.get("SEARCH_QUERY_LLM_MAX_RETRIES", "0"))))
-SEARCH_QUERY_MAX_VARIANTS = min(50, max(0, int(os.environ.get("SEARCH_QUERY_MAX_VARIANTS", "8"))))
+SEARCH_QUERY_MAX_VARIANTS = max(0, int(os.environ.get("SEARCH_QUERY_MAX_VARIANTS", "8")))
 SEARCH_QUERY_MIN_RELEVANCE = min(1.0, max(0.0, float(os.environ.get("SEARCH_QUERY_MIN_RELEVANCE", "0.72"))))
 SEARCH_QUERY_CACHE_TTL_SECONDS = min(31536000, max(0, int(os.environ.get("SEARCH_QUERY_CACHE_TTL_SECONDS", "604800"))))
 PHONE_EXTRACTION_MAX_DEPTH = max(1, min(32, int(os.environ.get("PHONE_EXTRACTION_MAX_DEPTH", "12"))))

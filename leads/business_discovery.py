@@ -5,6 +5,7 @@ import json
 import logging
 import threading
 import time
+from datetime import timedelta
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlparse
 
@@ -14,6 +15,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from .models import JobContact, SearchJob, SourceExecution
+from .aggregation import persist_job_contact
 from .normalization import normalize_iranian_mobile, short_business_description
 from .web_search import _public_http_url, _root_website
 
@@ -146,13 +148,14 @@ def _create_remote_job(client, job, base_url, headers, stats):
         client, "POST", f"{base_url}/v1/discover", stage="job creation", stats=stats,
         headers={**headers, "Idempotency-Key": idempotency_key}, json=_request_body(job),
     )
-    if payload.get("schema_version") not in (None, 2):
+    if payload.get("schema_version") not in (None, 2, 4):
         raise BusinessDiscoveryError("Business Discovery returned an unsupported API schema version.")
     remote_id = payload.get("job_id")
     if not isinstance(remote_id, (str, int)) or not str(remote_id).strip():
         raise BusinessDiscoveryError("Business Discovery did not return a job ID.")
     urls = {name: _resolve_api_url(base_url, payload.get(f"{name}_url"))
-            for name in ("events", "status", "result", "stop")}
+            for name in ("events", "status", "result")}
+    urls["stop"] = _resolve_api_url(base_url, payload.get("stop_url") or payload.get("stop"))
     return {"job_id": str(remote_id), **urls, "last_event_id": ""}
 
 
@@ -191,6 +194,45 @@ def _checkpoint_progress(execution, remote, stats, event_id=None):
     _checkpoint(execution, remote)
 
 
+def _deliver_pending_decision(client, execution, remote, headers, stats):
+    pending = remote.get("pending_decision")
+    if not isinstance(pending, dict):
+        return
+    decision_url = _resolve_api_url(_base_url(), pending.get("decision_url"))
+    value = bool(pending.get("value"))
+    decision_id = str(pending.get("decision_id") or "")
+    if not decision_id:
+        raise BusinessDiscoveryError("Business Discovery url_completed event omitted decision_id.")
+    body = b"true" if value else b"false"
+    for attempt in range(5):
+        try:
+            stats.request_count += 1
+            response = client.post(
+                decision_url, content=body,
+                headers={**headers, "Content-Type": "application/json", "Idempotency-Key": decision_id},
+            )
+            if response.status_code >= 400:
+                raise _api_error("URL approval decision", response)
+            break
+        except (httpx.TransportError, BusinessDiscoveryError) as exc:
+            if isinstance(exc, BusinessDiscoveryError) and exc.status_code in {400, 401, 403, 404, 409}:
+                raise
+            if attempt == 4:
+                raise BusinessDiscoveryError(
+                    f"Business Discovery decision delivery is pending durable retry ({type(exc).__name__}).",
+                    rate_limited=True,
+                ) from None
+            time.sleep(min(2 ** attempt, 8))
+    event_id = str(pending.get("event_id") or "")
+    if not value:
+        # A false URL decision is itself the graceful stop instruction.
+        remote["stop_requested"] = True
+    remote.pop("pending_decision", None)
+    if event_id:
+        remote["last_event_id"] = event_id
+    _checkpoint_progress(execution, remote, stats)
+
+
 def _is_locally_cancelled(job_id):
     return SearchJob.objects.filter(pk=job_id, status=SearchJob.Status.CANCELLED).exists()
 
@@ -200,13 +242,10 @@ def _site_key(url):
 
 
 def _records_from_result(payload):
-    """Read flat API v2 result records (and tolerate the v2 result wrapper)."""
+    """Read the v4 authoritative flat result collection."""
     if not isinstance(payload, dict):
         return []
-    wrapped = payload.get("result")
-    if isinstance(wrapped, list):
-        return [item for item in wrapped if isinstance(item, dict)]
-    root = wrapped if isinstance(wrapped, dict) else payload
+    root = payload.get("result") if isinstance(payload.get("result"), dict) else payload
     items = root.get("results")
     if isinstance(items, list):
         return [item for item in items if isinstance(item, dict)]
@@ -214,7 +253,7 @@ def _records_from_result(payload):
 
 
 def _persist_website_result(job, record, stats):
-    """Persist one flat v2 record; callers pass every record from an atomic URL batch."""
+    """Persist one v4 URL result while enforcing the shared exact target."""
     website_url = record.get("website_url") or ""
     website = _root_website(website_url)
     business_name = str(record.get("business_name") or record.get("name") or record.get("page_title") or "")[:255]
@@ -228,19 +267,15 @@ def _persist_website_result(job, record, stats):
     source_url = record.get("source_url", "")
     source_url = source_url if isinstance(source_url, str) and _public_http_url(source_url) else ""
     try:
-        with transaction.atomic():
-            current = SearchJob.objects.select_for_update().get(pk=job.pk)
-            _, created = JobContact.objects.get_or_create(
-                search_job=current,
-                normalized_number=normalized,
-                defaults={
-                    "source_name": "web", "website": website,
-                    "evidence_url": source_url[:1000], "business_name": business_name,
-                    "address": address, "description": description,
-                },
-            )
-            stats.contacts_created += int(created)
-            stats.duplicates += int(not created)
+        contact, created = persist_job_contact(
+            job, normalized, source_name="web", defaults={
+                "website": website, "evidence_url": source_url[:1000],
+                "business_name": business_name, "address": address,
+                "description": description,
+            },
+        )
+        stats.contacts_created += int(created)
+        stats.duplicates += int(contact is not None and not created)
     except Exception:
         stats.contact_error_count += 1
         logger.warning("Could not persist one Business Discovery contact for job %s", job.pk)
@@ -363,6 +398,10 @@ def run_business_discovery_lane(job: SearchJob, execution: SourceExecution) -> i
                 remote = _create_remote_job(client, job, base_url, headers, stats)
                 _checkpoint_progress(execution, remote, stats)
 
+            # A prior worker may have delivered the decision but lost its response.
+            # The same ID and Boolean are idempotent, so retry before reading SSE.
+            _deliver_pending_decision(client, execution, remote, headers, stats)
+
             def monitor_global_stop():
                 # MCP lanes may reach the global target while this thread is blocked
                 # in SSE waiting for the next remote event. Observe shared DB state
@@ -419,7 +458,7 @@ def run_business_discovery_lane(job: SearchJob, execution: SourceExecution) -> i
                             event_type = event.event.strip().lower()
                             if event_type == "warning":
                                 stats.warning_count += 1
-                            if event_type == "url_results_found":
+                            if event_type == "url_completed":
                                 records = data.get("results")
                                 if isinstance(records, list):
                                     for record in records:
@@ -430,6 +469,22 @@ def run_business_discovery_lane(job: SearchJob, execution: SourceExecution) -> i
                                         if key:
                                             stats.successful_websites.add(key)
                                         _persist_website_result(job, record, stats)
+                                decision_id = data.get("decision_id")
+                                decision_url = _resolve_api_url(base_url, data.get("decision_url"))
+                                should_continue = (
+                                    not _is_locally_cancelled(job.pk)
+                                    and JobContact.objects.filter(search_job_id=job.pk).count() < job.requested_phone_count
+                                )
+                                remote["pending_decision"] = {
+                                    "decision_id": str(decision_id or ""),
+                                    "decision_url": decision_url,
+                                    "value": bool(should_continue),
+                                    "event_id": event.event_id,
+                                }
+                                # Persist the intended Boolean before network delivery;
+                                # do not advance Last-Event-ID until the POST succeeds.
+                                _checkpoint_progress(execution, remote, stats)
+                                _deliver_pending_decision(client, execution, remote, headers, stats)
                             locally_cancelled = _is_locally_cancelled(job.pk)
                             if ((locally_cancelled or JobContact.objects.filter(search_job_id=job.pk).count() >= job.requested_phone_count)
                                     and not remote.get("stop_requested")
@@ -437,8 +492,11 @@ def run_business_discovery_lane(job: SearchJob, execution: SourceExecution) -> i
                                 _request_remote_stop(client, remote, headers, stats)
                             if event_type in {"job_completed", "job_failed", "job_stopped"}:
                                 terminal_state = {"job_completed": "completed", "job_failed": "failed", "job_stopped": "stopped"}[event_type]
-                            last_event_id = event.event_id
-                            _checkpoint_progress(execution, remote, stats, last_event_id)
+                            if event_type != "url_completed":
+                                last_event_id = event.event_id
+                                _checkpoint_progress(execution, remote, stats, last_event_id)
+                            else:
+                                last_event_id = str(remote.get("last_event_id") or last_event_id)
                             if terminal_state:
                                 break
                     if terminal_state:
@@ -493,9 +551,10 @@ def run_business_discovery_lane(job: SearchJob, execution: SourceExecution) -> i
         _save_stats(execution, stats, remote, terminal_state or "error", failed=True)
         if exc.rate_limited:
             execution.status = SourceExecution.Status.RATE_LIMITED
+            execution.cooldown_until = timezone.now() + timedelta(minutes=1)
         execution.error_type = "rate_limit" if exc.rate_limited else "business_discovery_error"
         execution.error_details = str(exc)[:2000]
-        execution.save(update_fields=["status", "error_type", "error_details"])
+        execution.save(update_fields=["status", "error_type", "error_details", "cooldown_until"])
         return job.contacts.count()
     except Exception as exc:
         logger.exception("Unexpected Business Discovery failure for job %s", job.pk)

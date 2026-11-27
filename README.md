@@ -98,3 +98,11 @@ test -f .env || cp .env.example .env
 ```
 
 اگر lane وب خطا دارد، در جزئیات Job خطای مستقل آن دیده می‌شود؛ نخست JSON بودن API در تنظیمات SearXNG و سپس دسترسی Django/Celery به endpointهای SearXNG و Firecrawl را بررسی کنید. Jobهای broker فایل به worker جداگانه نیاز دارند.
+
+## Search continuation and exact result target
+
+Searches run four concurrent lanes: Neshan, Balad, Emalls, and Business Discovery v4. A job succeeds only after it stores the requested number of unique valid Iranian mobile numbers. A per-job serialized aggregation guard prevents concurrent lanes from exceeding that count.
+
+Business Discovery requires an automatic raw Boolean decision for every `url_completed` event. Pending decisions and SSE cursors are checkpointed so a worker can safely retry the same decision after a restart. See [docs/BUSINESS_DISCOVERY.md](docs/BUSINESS_DISCOVERY.md).
+
+Recoverable MCP rate limits pause only the affected lane. SearchJob remains running and stores its next resume time; Celery beat requeues due jobs without restarting completed sources. Apply the new migration with `python manage.py migrate`, and run both Celery worker and beat in production. Regression tests use mocks and do not verify live provider availability.

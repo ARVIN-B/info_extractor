@@ -226,8 +226,8 @@ class EmallsAdapter(SourceAdapter):
                     record["_source_province"] = _first(shop, "province") or province
                     record["_source_raw"] = {"shops_response": search_response, "shop": shop}
                     record["_phone_extraction_payload"] = {"shop": shop}
-                    # Shop search can already return full contact data. Spend a detail call only
-                    # when it did not provide a mobile, keeping the total MCP budget bounded.
+                    # Shop search can already return full contact data. Request a profile
+                    # only when the search result does not contain a mobile.
                     profile = {}
                     if not extract_iranian_mobiles(record["_phone_extraction_payload"]):
                         profile_name = tools(client, self.source_id, "detail")

@@ -72,14 +72,6 @@ class MCPSourceError(Exception):
         self.retry_count = 0
 
 
-class MCPBudgetExhausted(Exception):
-    """Expected internal budget boundary, not an upstream source error."""
-
-    def __init__(self, message, global_budget=False):
-        super().__init__(message)
-        self.error_type = "global_budget_exhausted" if global_budget else "fair_share_exhausted"
-
-
 def _rate_limit_details(message):
     text = str(message)
     limited = bool(re.search(r"\b429\b|rate[ -]?limit|too many requests|daily quota|monthly quota|quota exceeded", text, re.IGNORECASE))
@@ -111,16 +103,25 @@ def _rate_limit_details(message):
         return True, 60
     if re.search(r"daily quota|monthly quota|quota exceeded", text, re.IGNORECASE):
         return True, None
-    return True, 60
+    return True, None
 
 
 def _rate_limit_reset_seconds(message):
     match = re.search(r"(?i)(?:x-ratelimit-reset|rate.?limit.?reset|reset(?:s|_at|_time)?|quota.?reset)\s*[:=]\s*(\d{10,13})", str(message))
-    if not match:
+    if match:
+        value = int(match.group(1))
+        timestamp = value / 1000 if value > 10**12 else value
+        return max(1, int(timestamp - datetime.now(datetime_timezone.utc).timestamp()))
+    iso = re.search(r"(?i)(?:reset(?:s|_at|_time)?|quota.?reset)\s*[:=]\s*(\d{4}-\d{2}-\d{2}[T ][\d:.+-]+Z?)", str(message))
+    if not iso:
         return None
-    value = int(match.group(1))
-    timestamp = value / 1000 if value > 10**12 else value
-    return max(1, int(timestamp - datetime.now(datetime_timezone.utc).timestamp()))
+    try:
+        reset_at = datetime.fromisoformat(iso.group(1).replace("Z", "+00:00"))
+        if reset_at.tzinfo is None:
+            reset_at = reset_at.replace(tzinfo=datetime_timezone.utc)
+        return max(1, int((reset_at - datetime.now(datetime_timezone.utc)).total_seconds()))
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 @dataclass

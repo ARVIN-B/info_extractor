@@ -19,3 +19,13 @@
 - [x] اجرای جست‌وجوی واقعی متنوع «کافه» در تهران: ۹ کسب‌وکار یکتا، هر ۹ دارای تلفن معتبر و وب‌سایت؛ هر دو منبع موفق شدند.
 - [x] بازبینی HTTP صفحهٔ job و خروجی‌ها: صفحه، JSON و Excel همگی status 200؛ JSON شامل ۶۷ نتیجه و فایل Excel امضای معتبر XLSX داشت.
 - [x] پاک‌کردن jobهای آزمایشی ناموفق/نویزدار؛ jobهای نهایی ۱۱ و ۱۲ در تاریخچهٔ حساب باقی ماندند.
+
+## New Update 8 reliability checks
+
+- [x] Switch Business Discovery web handling to v4 `url_completed`; post a raw JSON Boolean to the validated same-origin decision URL for successful, empty, and errored URLs.
+- [x] Persist decision ID, Boolean, URL, and event ID before POST; replay the same decision after transport failure and commit the SSE cursor only after acceptance.
+- [x] Enforce the requested unique-mobile count at the shared `JobContact` write path for MCP and web lanes.
+- [x] Keep jobs active during recoverable MCP cooldowns; Celery beat requeues due jobs and only due source lanes while preserving checkpoints.
+- [x] Resume map detail failures at the affected record and persist map search cursors before issuing a request.
+- [x] Show job/source cooldown times in job detail.
+- [ ] Live Business Discovery and MCP provider integration was not run as part of offline regression validation.

@@ -12,3 +12,8 @@
 شمارهٔ خروجی به شکل `09XXXXXXXXX` canonical می‌شود. قید یکتایی `(search_job, normalized_number)` منبع برنده را نگه می‌دارد و duplicate بین laneها را حذف می‌کند. آدرس فقط وقتی یکی از مسیرها منتشر کند در خروجی می‌آید.
 
 هر lane رکورد `SourceExecution` مستقل و خطای مستقل دارد. محدودیت rate upstream با cooldown و حفظ نتایج قبلی مدیریت می‌شود؛ retry بی‌نهایت یا proxy rotation انجام نمی‌شود. نام منابع غیرفعال، connectorها و بسته‌هایشان از runtime و `requirements.txt` حذف شده‌اند.
+# Update 8 recovery and target behavior
+
+`JobContact` holds only canonical unique mobile numbers up to the requested target. When a source receives a temporary limit, it persists the exact checkpoint and cooldown, then waits independently. Celery beat periodically requeues jobs whose cooldown has expired; completed lanes remain completed. Permanent authentication, schema, or configuration failures do not retry indefinitely.
+
+Business Discovery v4 uses an automatic approval decision after every `url_completed` event. The lane stores and retries an idempotent decision and resumes SSE from the last committed event. See [BUSINESS_DISCOVERY.md](BUSINESS_DISCOVERY.md) for configuration and recovery details.

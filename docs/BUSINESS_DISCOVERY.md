@@ -1,10 +1,10 @@
-﻿# Business Discovery API v2
+# Business Discovery v4
 
-The web lane uses the Remote Business Discovery API as one of the four concurrent sources. When enabled, it replaces SearXNG/Firecrawl for that lane; a remote failure does not silently start a second crawler. Setting `BUSINESS_DISCOVERY_ENABLED=False` keeps the existing local fallback available.
+The web lane connects to the separately deployed Business Discovery service. Info Extractor owns the global target because Neshan, Balad, Emalls, and web results contribute to one job.
 
 ## Configuration
 
-Set these values for the Django process and every Celery worker:
+Set these values for Django and every Celery worker:
 
 ```dotenv
 BUSINESS_DISCOVERY_ENABLED=True
@@ -15,30 +15,34 @@ BUSINESS_DISCOVERY_READ_TIMEOUT=45
 BUSINESS_DISCOVERY_MAX_RECONNECTS=5
 ```
 
-Keep the API key in the ignored `.env` or deployment secret configuration. Do not expose the service or bearer token over public plain HTTP; use HTTPS or a private authenticated tunnel.
+The API key stays in deployment secrets or the ignored `.env`. Requests use Bearer authentication; credentials are not stored in checkpoints, diagnostics, or logs.
 
-## API and result behavior
+## Job and URL approval flow
 
-The adapter creates jobs with `POST /v1/discover` using `keyword`, `province`, and `count: null`. An idempotency key derived from the local search job prevents duplicate remote jobs after a worker restart. The returned events/status/result/stop URLs are constrained to the configured origin.
+Info Extractor sends `POST /v1/discover` with `keyword`, `province`, and `count: null`. The idempotency key is derived from the local SearchJob ID, so a worker restart resumes the same remote job. Returned events, status, result, stop, and per-URL decision URLs must match the configured origin.
 
-SSE is resumed with durable `Last-Event-ID`. The adapter consumes `url_results_found` and validates every flat `data.results` entry (`number`, `source_url`, `website_url`, `page_title`, `page_description`). It preserves the exact source page URL as evidence and keeps the website root separate. Replayed records are safe because local contacts are uniquely constrained by normalized mobile number.
+For every `url_completed` SSE event, including empty results and crawl errors, the lane processes `data.results` and sends a raw JSON Boolean to the returned `decision_url`. It sends `true` while the shared unique-mobile target is unmet and the local job is active, otherwise `false`. The decision ID, URL, Boolean, and event ID are saved before sending. A lost response retries the same Boolean and ID; SSE `Last-Event-ID` advances only after delivery succeeds. A pending decision is replayed from its checkpoint after recovery. Legacy `url_results_found` is not used to count contacts.
 
-The global target is shared with Neshan, Balad, and Emalls. When any source reaches it, no new provider request is started, but already-returned MCP pages and complete URL result batches are persisted in full. This may exceed the requested count by design. The web lane then calls the remote stop endpoint and continues SSE until a terminal event, then fetches the authoritative final result. A lightweight monitor also requests stop if an MCP lane reaches the target while SSE is waiting for an event. Manual cancellation follows the same graceful remote stop path and does not terminate the worker mid-request.
+SSE reconnects use the last committed event ID. When MCP reaches the target while the web lane is waiting, the stop monitor requests a remote graceful stop. The lane continues to a terminal event and reconciles the final result; all writes still pass through the exact target guard.
 
-`SourceExecution` persists the remote job ID, last SSE event ID, progress counters, and stop state for worker recovery. API keys are never copied into checkpoints or diagnostics. Source request counts use an integer field to avoid the former small-integer ceiling. Celery refreshes a job heartbeat while the four lanes are working, so stale-job recovery does not mistake a legitimately long search for a dead worker.
+## Shared target and completion
 
-## MCP and pagination behavior
+The target counts unique valid Iranian mobiles in `JobContact`, normalized to `09XXXXXXXXX`. Writes from all four lanes are serialized per job, recheck the current count inside a transaction, and reject a new contact after the requested number. Duplicate numbers remain deduplicated. Business and evidence records can still retain source context. A job completes successfully only at its requested count; otherwise it reports partial/failure when all sources are exhausted or permanently unavailable.
 
-Neshan, Balad, and Emalls run as independent workers alongside the web lane. The application no longer reserves a fair share of records or imposes total/per-source MCP call/page quotas. Pagination follows the provider's declared page range when one exists; an unbounded page schema continues until the provider returns a short/empty page. Provider request limits, rate limits, retry bounds, and MCP maximum page sizes remain in force. `SEARCH_PAGES_PER_BATCH` controls checkpoint granularity only; it is not a total page limit.
+## MCP cooldowns and recovery
 
-## Validation
+Neshan, Balad, and Emalls run independently. A recoverable rate limit or temporary network error saves the current query/page/record/detail checkpoint and a cooldown. Other lanes continue. After the cooldown, Celery requeues the job and only due lanes; completed lanes stay completed. Repeated limits create repeated durable waits. Permanent configuration, authentication, and schema errors fail only their own lane.
 
-All regression tests use mocked HTTP/SSE and MCP behavior; no production discovery calls are part of tests:
+`SEARCH_PAGES_PER_BATCH` controls resumable page batch size, not a total page quota. Provider-declared page ranges remain authoritative; repeated pages are detected to avoid loops. Detail retries resume at the affected record. The periodic recovery task runs every 30 seconds and does not hold a worker during long cooldowns.
+
+## Validation and operations
+
+Run local regression tests without production discovery calls:
 
 ```bash
-python manage.py test leads.test_business_discovery
+python manage.py test leads
 python manage.py check
 python manage.py makemigrations --check --dry-run
 ```
 
-Apply migrations during deployment with `python manage.py migrate`, then restart web and Celery worker processes with matching environment configuration.
+Apply database updates with `python manage.py migrate`, then run both the web process and Celery worker/beat with matching settings. If using `filesystem://` as the Celery broker, start the worker separately.
