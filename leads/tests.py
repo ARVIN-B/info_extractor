@@ -448,7 +448,7 @@ class ParallelJobTests(TransactionTestCase):
         execution = SourceExecution.objects.get(search_job=job, source_name="web")
         self.assertEqual(response.status_code, 302)
         self.assertEqual(job.status, SearchJob.Status.CANCELLED)
-        self.assertEqual(execution.status, SourceExecution.Status.CANCELLED)
+        self.assertEqual(execution.status, SourceExecution.Status.RUNNING)
 
     def test_cancel_job_updates_active_rows_in_one_short_transaction(self):
         job = make_job(status=SearchJob.Status.QUEUED)

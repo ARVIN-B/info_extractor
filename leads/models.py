@@ -30,6 +30,7 @@ class SearchJob(models.Model):
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.QUEUED)
     celery_task_id = models.CharField(max_length=255, blank=True)
     started_at = models.DateTimeField(null=True, blank=True)
+    last_heartbeat_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
     total_raw_results = models.PositiveIntegerField(default=0)
     total_unique_businesses = models.PositiveIntegerField(default=0)
@@ -49,6 +50,7 @@ class SourceExecution(models.Model):
         QUEUED = "queued", "در صف"
         RUNNING = "running", "در حال اجرا"
         CANCELLED = "cancelled", "لغوشده"
+        STOPPED = "stopped", "متوقف‌شده پس از رسیدن به هدف"
         PARTIAL = "partial", "نیمه‌کامل"
         SKIPPED = "skipped", "موقتاً متوقف"
         RATE_LIMITED = "rate_limited", "محدودیت موقت منبع"
@@ -62,7 +64,7 @@ class SourceExecution(models.Model):
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.QUEUED)
     started_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
-    request_count = models.PositiveSmallIntegerField(default=0)
+    request_count = models.PositiveIntegerField(default=0)
     result_count = models.PositiveIntegerField(default=0)
     error_count = models.PositiveSmallIntegerField(default=0)
     query_variants = models.JSONField(default=list, blank=True)

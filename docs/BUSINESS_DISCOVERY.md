@@ -1,35 +1,39 @@
-# Remote Business Discovery web lane
+﻿# Business Discovery API v2
 
-When `BUSINESS_DISCOVERY_ENABLED=True`, the existing `web` source execution uses the remote Business Discovery API. It replaces SearXNG/Firecrawl for that execution; it does not add a fifth lane. Set the flag to `False` to use the existing local SearXNG and Firecrawl implementation. A remote error never silently switches providers.
+The web lane uses the Remote Business Discovery API as one of the four concurrent sources. When enabled, it replaces SearXNG/Firecrawl for that lane; a remote failure does not silently start a second crawler. Setting `BUSINESS_DISCOVERY_ENABLED=False` keeps the existing local fallback available.
 
 ## Configuration
 
-Set these variables for both the Django web process and every Celery worker:
+Set these values for the Django process and every Celery worker:
 
 ```dotenv
 BUSINESS_DISCOVERY_ENABLED=True
-BUSINESS_DISCOVERY_BASE_URL=http://195.248.240.152:8091
+BUSINESS_DISCOVERY_BASE_URL=https://your-private-endpoint
 BUSINESS_DISCOVERY_API_KEY=your-private-token
 BUSINESS_DISCOVERY_CONNECT_TIMEOUT=10
 BUSINESS_DISCOVERY_READ_TIMEOUT=45
 BUSINESS_DISCOVERY_MAX_RECONNECTS=5
 ```
 
-The API key belongs in the ignored local `.env` or the deployment platform's secret environment settings. It is never included in application logs, diagnostics, test fixtures, or `.env.example`. The configured endpoint uses plain HTTP; a bearer token sent over public HTTP can be intercepted. For production, put the API behind HTTPS or a private authenticated tunnel, update `BUSINESS_DISCOVERY_BASE_URL`, and rotate any token that has already crossed an untrusted network.
+Keep the API key in the ignored `.env` or deployment secret configuration. Do not expose the service or bearer token over public plain HTTP; use HTTPS or a private authenticated tunnel.
 
-## Search and result semantics
+## API and result behavior
 
-The create request sends `job.trade_name` as `keyword`, the selected city/province as `province` (or `ایران` for nationwide searches), and the requested phone count clamped to 1–100 as `count`. The remote `count` means websites to process, while the local requested count means unique mobile numbers. The local phone cap is enforced independently. Once that cap is reached, the client continues reading remote events through the terminal event so the remote work is drained; only a user cancellation stops local consumption.
+The adapter creates jobs with `POST /v1/discover` using `keyword`, `province`, and `count: null`. An idempotency key derived from the local search job prevents duplicate remote jobs after a worker restart. The returned events/status/result/stop URLs are constrained to the configured origin.
 
-The returned event, status, and result URLs are resolved relative to the configured base and required to remain on that same origin. The SSE stream is read incrementally with `Accept: text/event-stream`, ignores heartbeat comments, handles multi-line `data:`, and resumes using `Last-Event-ID` for a bounded number of reconnects. No database transaction is held while waiting for the stream. Each valid phone is normalized by the existing Iranian mobile utility and persisted immediately through `JobContact`; the existing per-job unique-phone constraint handles replay and cross-site duplicates. Names, addresses, descriptions, and URLs are saved only when the remote result actually supplies them.
+SSE is resumed with durable `Last-Event-ID`. The adapter consumes `url_results_found` and validates every flat `data.results` entry (`number`, `source_url`, `website_url`, `page_title`, `page_description`). It preserves the exact source page URL as evidence and keeps the website root separate. Replayed records are safe because local contacts are uniquely constrained by normalized mobile number.
 
-After a terminal event/status, the client fetches the final result and reconciles it with already-saved SSE contacts. `SourceExecution.checkpoint` keeps the remote job and resume position so a restarted worker can continue the same remote job instead of creating another one. Sanitized `SourceExecution.diagnostics.business_discovery` records the remote job ID, event/reconnect counts, successful website count, malformed event count, and phone/contact counts. `result_count` represents successful remote websites; the job's visible progress and requested target remain based on unique local phone numbers.
+The global target is shared with Neshan, Balad, and Emalls. When any source reaches it, no new provider request is started, but already-returned MCP pages and complete URL result batches are persisted in full. This may exceed the requested count by design. The web lane then calls the remote stop endpoint and continues SSE until a terminal event, then fetches the authoritative final result. A lightweight monitor also requests stop if an MCP lane reaches the target while SSE is waiting for an event. Manual cancellation follows the same graceful remote stop path and does not terminate the worker mid-request.
 
-## Deployment and validation
+`SourceExecution` persists the remote job ID, last SSE event ID, progress counters, and stop state for worker recovery. API keys are never copied into checkpoints or diagnostics. Source request counts use an integer field to avoid the former small-integer ceiling. Celery refreshes a job heartbeat while the four lanes are working, so stale-job recovery does not mistake a legitimately long search for a dead worker.
 
-The project `.env.example` contains empty placeholders only. On Chabokan, configure the same variables in the web and Celery worker environments, restart both processes, then start a normal search. The job detail page already refreshes while running and reads `JobContact`, so each persisted SSE result appears before the remote job completes.
+## MCP and pagination behavior
 
-Offline regression tests use mocked HTTP/SSE responses and never call the public API:
+Neshan, Balad, and Emalls run as independent workers alongside the web lane. The application no longer reserves a fair share of records or imposes total/per-source MCP call/page quotas. Pagination follows the provider's declared page range when one exists; an unbounded page schema continues until the provider returns a short/empty page. Provider request limits, rate limits, retry bounds, and MCP maximum page sizes remain in force. `SEARCH_PAGES_PER_BATCH` controls checkpoint granularity only; it is not a total page limit.
+
+## Validation
+
+All regression tests use mocked HTTP/SSE and MCP behavior; no production discovery calls are part of tests:
 
 ```bash
 python manage.py test leads.test_business_discovery
@@ -37,4 +41,4 @@ python manage.py check
 python manage.py makemigrations --check --dry-run
 ```
 
-No schema migration or new Python dependency is required.
+Apply migrations during deployment with `python manage.py migrate`, then restart web and Celery worker processes with matching environment configuration.

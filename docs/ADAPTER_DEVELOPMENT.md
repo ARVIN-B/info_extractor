@@ -18,8 +18,13 @@
 
 ## عملیات و محدودیت
 
-- `SOURCE_TIMEOUT_SECONDS`, `SOURCE_MAX_CALLS_PER_JOB`, `MAX_MCP_CALLS_PER_JOB`, `SOURCE_RATE_LIMIT_COOLDOWN_SECONDS` بودجه و cooldown را کنترل می‌کنند. سقف job بین منبع‌های pending رزرو می‌شود. Queryها، مناطق بررسی‌شده و truncation هر source در `SourceExecution` ثبت می‌شوند.
 - جزئیات Neshan و Balad با حداقل فاصلهٔ قابل‌تنظیم کنترل و response آن‌ها به‌طور امن cache می‌شود؛ 429 باید cooldown و حفظ نتایج جزئی را فعال کند، نه retry فشرده.
 - خطای HTTP/MCP مجاز است، اما درخواست‌های تکراری هنگام cooldown اجرا نمی‌شوند. source ممکن است در UI `partial`, `skipped` یا `failed` باشد.
 - proxy اختیاری هر source از `.env` به همان MCP فرزند پاس داده می‌شود. این برنامه CAPTCHA، ورود، paywall یا محدودیت upstream را دور نمی‌زند.
 - تغییر مدل نیازمند migration additive است. روی deploy، migration را جداگانه بازبینی و با دستور `manage.py migrate` در پنجرهٔ انتشار اعمال کن.
+
+## Concurrent discovery behavior
+
+Neshan, Balad, Emalls, and the Business Discovery web lane are submitted together to a four-worker pool. The global unique-mobile target is checked before starting each new provider request. Full responses already in flight are saved even if they cross that target. MCP pagination follows provider response/schema boundaries; application call/page/result quotas are not used to divide work. Provider rate limits and bounded transient retries remain active.
+
+The remote web adapter follows the Business Discovery API v2 contract; see [BUSINESS_DISCOVERY.md](BUSINESS_DISCOVERY.md) for `count: null`, durable SSE, URL-atomic batches, and graceful stop behavior.

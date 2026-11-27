@@ -86,6 +86,11 @@ def job_detail(request, job_id):
         "status_label": item.get_status_display(),
         "count": job.contacts.filter(source_name=item.source_name).count(),
         "requests": item.request_count,
+        "records": item.result_count,
+        "duplicates": ((item.diagnostics.get("business_discovery", {}).get("duplicates", 0)
+                        if isinstance(item.diagnostics.get("business_discovery", {}), dict) else 0)
+                       + item.diagnostics.get("duplicate_job_contacts", 0)
+                       if isinstance(item.diagnostics, dict) else 0),
         "errors": item.error_count,
         "message": item.error_details,
     } for item in executions]
@@ -105,7 +110,6 @@ def job_detail(request, job_id):
 @require_POST
 def cancel_job(request, job_id):
     job = owned_job(request.user, job_id)
-    was_running = job.status == SearchJob.Status.RUNNING
     cancelled = False
     for attempt in range(4):
         try:
@@ -122,7 +126,7 @@ def cancel_job(request, job_id):
                 if changed:
                     SourceExecution.objects.filter(
                         search_job_id=job.pk,
-                        status__in=[SourceExecution.Status.QUEUED, SourceExecution.Status.RUNNING],
+                        status=SourceExecution.Status.QUEUED,
                     ).update(
                         status=SourceExecution.Status.CANCELLED,
                         completed_at=now,
@@ -153,7 +157,9 @@ def cancel_job(request, job_id):
             from config.celery import app as celery_app
 
             celery_app.control.revoke(
-                job.celery_task_id, terminate=was_running, signal="SIGTERM"
+                # Running workers own provider requests and must remain alive long
+                # enough to send graceful remote stop and persist in-flight results.
+                job.celery_task_id, terminate=False
             )
         except Exception:
             pass

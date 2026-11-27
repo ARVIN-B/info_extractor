@@ -1,9 +1,11 @@
 import logging
 from datetime import timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
 
 from celery import shared_task
-from django.db import transaction
+from django.db import connections, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from .models import JobContact, SearchJob, SourceExecution
@@ -25,15 +27,30 @@ def purge_expired_source_payloads():
     return {"purged": count}
 
 
-@shared_task(bind=True, name="leads.run_search_job", acks_late=True, reject_on_worker_lost=True, time_limit=1800, soft_time_limit=1740)
+@shared_task(bind=True, name="leads.run_search_job", acks_late=True, reject_on_worker_lost=True)
 def run_search_job(self, job_id):
     started_at = timezone.now()
     claimed = SearchJob.objects.filter(pk=job_id, status=SearchJob.Status.QUEUED).update(
-        status=SearchJob.Status.RUNNING, started_at=started_at,
+        status=SearchJob.Status.RUNNING, started_at=started_at, last_heartbeat_at=started_at,
     )
     if not claimed:
         status = SearchJob.objects.filter(pk=job_id).values_list("status", flat=True).first()
         return {"status": status or "missing"}
+    heartbeat_stop = threading.Event()
+
+    def heartbeat():
+        while not heartbeat_stop.wait(60):
+            try:
+                SearchJob.objects.filter(pk=job_id, status=SearchJob.Status.RUNNING).update(
+                    last_heartbeat_at=timezone.now(),
+                )
+            except Exception:
+                logger.warning("Could not refresh heartbeat for search job %s", job_id)
+            finally:
+                connections.close_all()
+
+    heartbeat_thread = threading.Thread(target=heartbeat, name=f"job-heartbeat-{job_id}", daemon=True)
+    heartbeat_thread.start()
     job = SearchJob.objects.get(pk=job_id)
     if not job.query_expansion:
         try:
@@ -59,7 +76,7 @@ def run_search_job(self, job_id):
             if job_status == SearchJob.Status.CANCELLED:
                 return
             if target_met():
-                if execution.status in {SourceExecution.Status.QUEUED, SourceExecution.Status.RUNNING}:
+                if execution.status == SourceExecution.Status.QUEUED:
                     execution.status = SourceExecution.Status.SKIPPED
                     execution.error_details = "هدف شماره‌های یکتا پیش از شروع این مسیر تکمیل شد."
                     execution.completed_at = timezone.now()
@@ -68,7 +85,8 @@ def run_search_job(self, job_id):
             if execution.status in {SourceExecution.Status.COMPLETED, SourceExecution.Status.FAILED,
                                     SourceExecution.Status.PARTIAL, SourceExecution.Status.SKIPPED,
                                     SourceExecution.Status.RATE_LIMITED, SourceExecution.Status.LONG_COOLDOWN,
-                                    SourceExecution.Status.BUDGET_EXHAUSTED, SourceExecution.Status.CANCELLED}:
+                                    SourceExecution.Status.BUDGET_EXHAUSTED, SourceExecution.Status.CANCELLED,
+                                    SourceExecution.Status.STOPPED}:
                 return
             if source_name == "web":
                 run_web_lane(job, execution)
@@ -115,7 +133,7 @@ def run_search_job(self, job_id):
         else:
             job.status = SearchJob.Status.COMPLETED
         job.completed_at = timezone.now()
-        job.save(update_fields=["status", "completed_at", "error_summary", "total_unique_businesses", "total_raw_results", "total_errors"])
+        job.save(update_fields=["status", "completed_at", "last_heartbeat_at", "error_summary", "total_unique_businesses", "total_raw_results", "total_errors"])
         return {"status": job.status, "phones": count, "requested": job.requested_phone_count, "errors": job.total_errors}
     except Exception:
         logger.exception("Search job %s failed", job_id)
@@ -128,22 +146,27 @@ def run_search_job(self, job_id):
         job.total_unique_businesses = JobContact.objects.filter(search_job=job).count()
         job.save(update_fields=["status", "completed_at", "error_summary", "total_unique_businesses"])
         raise
+    finally:
+        heartbeat_stop.set()
+        heartbeat_thread.join(timeout=2)
 
 
 @shared_task(name="leads.recover_stale_search_jobs")
 def recover_stale_search_jobs():
-    """Requeue jobs abandoned by a killed worker after their hard task-time limit."""
+    """Requeue jobs abandoned by a killed worker after heartbeat expiry."""
     cutoff = timezone.now() - timedelta(minutes=20)
-    stale_ids = list(SearchJob.objects.filter(status=SearchJob.Status.RUNNING, started_at__lt=cutoff).values_list("pk", flat=True))
+    stale_filter = Q(last_heartbeat_at__lt=cutoff) | Q(last_heartbeat_at__isnull=True, started_at__lt=cutoff)
+    stale_ids = list(SearchJob.objects.filter(status=SearchJob.Status.RUNNING).filter(stale_filter).values_list("pk", flat=True))
     for job_id in stale_ids:
         with transaction.atomic():
-            job = SearchJob.objects.select_for_update().filter(pk=job_id, status=SearchJob.Status.RUNNING, started_at__lt=cutoff).first()
+            job = SearchJob.objects.select_for_update().filter(pk=job_id, status=SearchJob.Status.RUNNING).filter(stale_filter).first()
             if not job:
                 continue
             job.status = SearchJob.Status.QUEUED
             job.started_at = None
+            job.last_heartbeat_at = None
             job.error_summary = "Worker interrupted; job was requeued automatically."
-            job.save(update_fields=["status", "started_at", "error_summary"])
+            job.save(update_fields=["status", "started_at", "last_heartbeat_at", "error_summary"])
             job.source_executions.filter(status__in=[SourceExecution.Status.RUNNING, SourceExecution.Status.FAILED]).update(
                 status=SourceExecution.Status.QUEUED, started_at=None, completed_at=None,
             )

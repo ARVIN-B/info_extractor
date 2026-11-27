@@ -260,7 +260,6 @@ class MCPToolClient:
         self.tools = tools
         self.request_count = 0
         self.distributed_limit = distributed_limit
-        self.request_allowance = None
 
     async def _call_with_source_limit(self, tool_name, arguments):
         config = SOURCE_REGISTRY[self.source_name]
@@ -315,11 +314,8 @@ class MCPToolClient:
             raise MCPSourceError(f"Invalid input schema for {tool_name}") from exc
         loop = asyncio.get_running_loop()
         started = loop.time()
-        attempts_started_at = self.request_count
         attempts = max(1, int(settings.SOURCE_RATE_LIMIT_MAX_RETRIES) + 1)
         for attempt in range(attempts):
-            if self.request_allowance is not None and self.request_count - attempts_started_at >= self.request_allowance:
-                raise MCPBudgetExhausted("No MCP calls remain in the reserved fair-share allowance.")
             self.request_count += 1
             try:
                 async with asyncio.timeout(settings.SOURCE_TIMEOUT_SECONDS):

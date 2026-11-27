@@ -113,6 +113,17 @@ def _known_center(city):
     return next((point for name, point in CITY_CENTERS.items() if normalize_text(name) == key), None)
 
 
+def _provider_limit(client, tool_name, preferred):
+    """Use the tool's advertised maximum when it exposes a result limit field."""
+    tool = client.tools[tool_name]
+    schema = getattr(tool, "input_schema", None) or getattr(tool, "inputSchema", None) or {}
+    definition = (schema.get("properties") or {}).get("limit", {}) if isinstance(schema, dict) else {}
+    maximum = definition.get("maximum") if isinstance(definition, dict) else None
+    minimum = definition.get("minimum", 1) if isinstance(definition, dict) else 1
+    value = int(maximum) if maximum is not None else int(preferred)
+    return max(int(minimum or 1), value)
+
+
 def get_scope_points(job):
     if job.geographic_scope_type == SearchJob.ScopeType.CITY:
         city = canonical_scope_name(job.geographic_scope_name, SearchJob.ScopeType.CITY)
@@ -123,24 +134,6 @@ def get_scope_points(job):
         capital = PROVINCE_CAPITALS.get(province)
         return [(capital or job.geographic_scope_name, _known_center(capital or ""))]
     return list(CITY_CENTERS.items())
-
-
-def calculate_source_budget(max_results, selected_source_count, remaining_results, completed_sources_before):
-    eligible = max(1, selected_source_count - completed_sources_before)
-    return min(remaining_results, math.ceil(remaining_results / eligible))
-
-
-def calculate_source_call_allowance(max_total_calls, max_source_calls, selected_source_count, calls_already_used, other_pending_sources):
-    """Reserve a fair share for pending sources while reclaiming unused capacity."""
-    per_source_reserve = min(
-        max_source_calls,
-        math.ceil(max_total_calls / max(1, selected_source_count)),
-    )
-    reserved_for_others = per_source_reserve * max(0, other_pending_sources)
-    return min(
-        max_source_calls,
-        max(0, max_total_calls - calls_already_used - reserved_for_others),
-    )
 
 
 def _catalog_page_fingerprint(candidates):
@@ -530,21 +523,24 @@ def save_lead(job, source, search_record, detail, return_created=False):
     newly_persisted = 0
     already_persisted = 0
     suppressed_count = 0
+    unique_job_contacts_created = 0
+    duplicate_job_contacts = 0
     for candidate in fields["mobile_candidates"]:
         normalized = normalize_iranian_mobile(candidate.raw_value)
         if not normalized:
             continue
         contact_job = SearchJob.objects.select_for_update().get(pk=job.pk)
-        if contact_job.contacts.count() < contact_job.requested_phone_count:
-            JobContact.objects.get_or_create(
-                search_job=contact_job,
-                normalized_number="0" + normalized[3:],
-                defaults={
-                    "source_name": source, "business_name": fields["name"][:255],
-                    "website": website, "address": fields["address"],
-                    "description": short_business_description(fields["description"]), "evidence_url": source_url,
-                },
-            )
+        _contact, contact_created = JobContact.objects.get_or_create(
+            search_job=contact_job,
+            normalized_number="0" + normalized[3:],
+            defaults={
+                "source_name": source, "business_name": fields["name"][:255],
+                "website": website, "address": fields["address"],
+                "description": short_business_description(fields["description"]), "evidence_url": source_url,
+            },
+        )
+        unique_job_contacts_created += int(contact_created)
+        duplicate_job_contacts += int(not contact_created)
         permission = (
             BusinessPhone.PermissionStatus.PUBLIC_BUSINESS_CONTACT if candidate.contact_context
             else BusinessPhone.PermissionStatus.UNKNOWN
@@ -593,6 +589,8 @@ def save_lead(job, source, search_record, detail, return_created=False):
         "valid_mobile_candidates": len(fields["mobile_candidates"]),
         "persisted_mobile_rows_created": newly_persisted,
         "mobile_rows_already_present": already_persisted,
+        "unique_job_contacts_created": unique_job_contacts_created,
+        "duplicate_job_contacts": duplicate_job_contacts,
         "suppressed_mobile_candidates": suppressed_count,
         "records_without_valid_mobile": int(not valid_phones),
         "raw_response_truncated_records": int(bool(raw.get("__truncated__"))) if isinstance(raw, dict) else 0,
@@ -785,6 +783,9 @@ async def _search_catalog_source(source, job, execution, adapter, client, invoke
             )
             candidates = discovery.records
             execution.truncated = execution.truncated or (discovery.truncated and discovery.next_page is None)
+            if discovery.truncated and discovery.next_page is None:
+                execution.error_type = "provider_page_limit"
+                execution.error_details = "The provider-declared page range ended while its final page remained full."
         except MCPSourceError as exc:
             candidates = getattr(exc, "partial_records", [])
             execution.truncated = execution.truncated or getattr(exc, "truncated", False)
@@ -808,13 +809,8 @@ async def _search_catalog_source(source, job, execution, adapter, client, invoke
             candidates_to_save = candidates
         resume_offset = None
         for record_index, (record, detail) in enumerate(candidates_to_save):
-            if await sync_to_async(lambda: job.contacts.count() >= job.requested_phone_count, thread_sensitive=True)():
-                break
             if index == variant_index and record_index < record_offset:
                 continue
-            if saved >= source_budget:
-                resume_offset = record_index
-                break
             record = dict(record)
             record["_query_variant"] = variant
             stable_id = str(record.get("_source_id") or _first(record, "id", "place_id", "token", "shop_id", "seller_id", "seller_code", "vendor_id", "company_id", "national_id") or "")
@@ -833,6 +829,15 @@ async def _search_catalog_source(source, job, execution, adapter, client, invoke
                 saved += 1
         execution.result_count += len(candidates)
         await sync_to_async(execution.save, thread_sensitive=True)(update_fields=["result_count"])
+        if await sync_to_async(
+            lambda: SearchJob.objects.filter(pk=job.pk, status=SearchJob.Status.CANCELLED).exists(),
+            thread_sensitive=True,
+        )():
+            execution.status = SourceExecution.Status.CANCELLED
+            execution.completed_at = timezone.now()
+            execution.error_details = "Search cancelled after preserving results from the in-flight provider page."
+            await sync_to_async(execution.save, thread_sensitive=True)(update_fields=["status", "completed_at", "error_details"])
+            return saved
         if resume_offset is not None:
             execution.checkpoint = {"kind": "catalog", "variant_index": index, "page": current_page, "record_offset": resume_offset, "page_fingerprints": prior_fingerprints}
             execution.status = SourceExecution.Status.QUEUED
@@ -855,22 +860,16 @@ async def _search_catalog_source(source, job, execution, adapter, client, invoke
             fingerprints = [item for item in prior_fingerprints if isinstance(item, dict)]
             if page_fingerprint:
                 fingerprints = [*fingerprints, {"page": current_page, "hash": page_fingerprint}]
-            execution.checkpoint = {"kind": "catalog", "variant_index": index, "page": next_page, "record_offset": 0, "page_fingerprints": fingerprints[-settings.SEARCH_MAX_PAGES_PER_SOURCE:]}
+            execution.checkpoint = {"kind": "catalog", "variant_index": index, "page": next_page, "record_offset": 0, "page_fingerprints": fingerprints}
             execution.status = SourceExecution.Status.QUEUED
             execution.completed_at = None
             await sync_to_async(execution.save, thread_sensitive=True)(update_fields=["checkpoint", "status", "completed_at"])
             return saved
         execution.checkpoint = {"kind": "catalog", "variant_index": index + 1, "page": 1, "record_offset": 0}
         await sync_to_async(execution.save, thread_sensitive=True)(update_fields=["checkpoint"])
-        if errors or saved >= source_budget:
-            if saved >= source_budget:
-                if index + 1 < len(variants):
-                    execution.status = SourceExecution.Status.QUEUED
-                    execution.completed_at = None
-                    await sync_to_async(execution.save, thread_sensitive=True)(update_fields=["status", "completed_at"])
-                    return saved
+        if errors:
             break
-        # One query variant per Celery invocation keeps MCP work and task duration bounded.
+        # Persist the next variant checkpoint before this lane starts its next request cycle.
         if index + 1 < len(variants):
             execution.status = SourceExecution.Status.QUEUED
             execution.completed_at = None
@@ -883,6 +882,8 @@ async def _search_catalog_source(source, job, execution, adapter, client, invoke
         execution.error_type = "source_error"
     elif was_rate_limited:
         execution.status = SourceExecution.Status.LONG_COOLDOWN if execution.error_type == "long_cooldown" else SourceExecution.Status.RATE_LIMITED
+    elif execution.error_type == "provider_page_limit":
+        execution.status = SourceExecution.Status.PARTIAL
     else:
         execution.status = SourceExecution.Status.COMPLETED
     execution.completed_at = timezone.now()
@@ -899,27 +900,14 @@ async def _search_source(source, job, execution):
     
     variants = get_source_query_variants(job.trade_name, source, getattr(job, "query_expansion", {}))
     scope_points = get_scope_points(job)
-    remaining = max(0, job.requested_phone_count - await sync_to_async(
-        lambda: job.contacts.count(), thread_sensitive=True
-    )())
-    if remaining == 0:
-        execution.status = SourceExecution.Status.COMPLETED
-        execution.completed_at = timezone.now()
-        await sync_to_async(execution.save, thread_sensitive=True)()
-        return 0
-    selected_sources = list(dict.fromkeys(job.selected_sources))
-    relevant_source_count = max(1, len(selected_sources))
-    prior_executions = await sync_to_async(
-        lambda: job.source_executions.filter(
-            source_name__in=selected_sources, status=SourceExecution.Status.COMPLETED
-        ).exclude(source_name=source).count(), thread_sensitive=True
-    )()
-    source_budget = calculate_source_budget(job.max_results, relevant_source_count, remaining, prior_executions)
+    source_budget = None
     processed_ids = set()
     saved = 0
     detail_errors = []
     detail_warnings = []
     detail_rate_limited = False
+    global_target_reached = False
+    cancelled_after_page = False
 
     cooldown = await sync_to_async(_active_source_cooldown, thread_sensitive=True)(source)
     if cooldown:
@@ -945,37 +933,6 @@ async def _search_source(source, job, execution):
         )()
         if target_reached:
             raise SearchTargetReached
-        job_calls = await sync_to_async(
-            lambda: sum(job.source_executions.values_list("request_count", flat=True)), thread_sensitive=True
-        )()
-        other_pending_sources = await sync_to_async(
-            lambda: job.source_executions.filter(
-                status__in=[SourceExecution.Status.QUEUED, SourceExecution.Status.RUNNING]
-            ).exclude(pk=execution.pk).count(),
-            thread_sensitive=True,
-        )()
-        source_call_allowance = calculate_source_call_allowance(
-            settings.MAX_MCP_CALLS_PER_JOB,
-            settings.SOURCE_MAX_CALLS_PER_JOB,
-            len(job.selected_sources),
-            job_calls,
-            other_pending_sources,
-        )
-        if job_calls >= settings.MAX_MCP_CALLS_PER_JOB:
-            execution.truncated = True
-            await sync_to_async(execution.save, thread_sensitive=True)(update_fields=["truncated"])
-            raise MCPBudgetExhausted("Global MCP call budget exhausted.", global_budget=True)
-        if source_call_allowance <= 0:
-            execution.truncated = True
-            await sync_to_async(execution.save, thread_sensitive=True)(update_fields=["truncated"])
-            raise MCPBudgetExhausted(f"{source} reached its fair share; remaining calls are reserved for other selected sources.")
-        if execution.request_count + client.request_count >= settings.SOURCE_MAX_CALLS_PER_JOB:
-            execution.truncated = True
-            await sync_to_async(execution.save, thread_sensitive=True)(update_fields=["truncated"])
-            raise MCPBudgetExhausted(f"{source} reached its per-source call budget.")
-        batch_remaining = settings.SOURCE_MAX_CALLS_PER_BATCH - client.request_count
-        lifetime_remaining = settings.SOURCE_MAX_CALLS_PER_JOB - execution.request_count
-        client.request_allowance = min(source_call_allowance, batch_remaining, lifetime_remaining)
         try:
             result = await client.call(tool_name, arguments)
         except MCPBudgetExhausted as exc:
@@ -1007,12 +964,6 @@ async def _search_source(source, job, execution):
         )
         await sync_to_async(_record_tool_diagnostics, thread_sensitive=True)(execution.pk, source, tool_name, result.data)
         await sync_to_async(execution.refresh_from_db, thread_sensitive=True)(fields=["diagnostics"])
-        cancelled = await sync_to_async(
-            lambda: SearchJob.objects.filter(pk=job.pk, status=SearchJob.Status.CANCELLED).exists(),
-            thread_sensitive=True,
-        )()
-        if cancelled:
-            raise SearchCancelled
         return result
 
     async with source_session(source, enforce_rate_limit=True) as client:
@@ -1036,7 +987,6 @@ async def _search_source(source, job, execution):
             if not location:
                 raise MCPSourceError(f"Could not resolve the {job.geographic_scope_type} location in {source}")
             scope_points = [(scope_points[0][0], (float(location["lat"]), float(location["lng"]))) ]
-        per_location_budget = max(1, source_budget // max(1, len(scope_points)))
         map_checkpoint = dict(execution.checkpoint or {})
         first_area = max(0, int(map_checkpoint.get("area_index", 0)))
         first_variant = max(0, int(map_checkpoint.get("variant_index", 0)))
@@ -1050,18 +1000,16 @@ async def _search_source(source, job, execution):
             variant_start = first_variant if area_index == first_area else 0
             for variant_index in range(variant_start, len(variants)):
                 variant = variants[variant_index]
-                if saved >= source_budget or location_saved >= per_location_budget:
-                    break
                 if source == "neshan":
                     near = place_name if _known_center(place_name) and job.geographic_scope_type != SearchJob.ScopeType.IRAN else f"{point[0]},{point[1]}"
-                    args = {"query": variant, "near": near, "limit": min(30, max(1, per_location_budget - location_saved))}
+                    args = {"query": variant, "near": near, "limit": _provider_limit(client, search_tool, 30)}
                 else:
                     args = {
                         "what": variant,
                         "lat": point[0],
                         "lng": point[1],
                         "radius_km": 20,
-                        "limit": min(40, max(1, per_location_budget - location_saved)),
+                        "limit": _provider_limit(client, search_tool, 40),
                     }
                 args = _with_phone_filter(client, search_tool, args)
                 if variant not in execution.query_variants:
@@ -1076,9 +1024,6 @@ async def _search_source(source, job, execution):
                 for record_index, record in enumerate(records):
                     if area_index == first_area and variant_index == first_variant and record_index < record_offset:
                         continue
-                    if saved >= source_budget or location_saved >= per_location_budget:
-                        resume_offset = record_index
-                        break
                     identifier = _first(record, "id", "place_id", "token")
                     if not identifier or str(identifier) in processed_ids:
                         continue
@@ -1086,7 +1031,7 @@ async def _search_source(source, job, execution):
                     if not is_relevant_trade_record(job.trade_name, variants, record):
                         continue
                     detail_arg = "place_id" if source == "neshan" else "id"
-                    if detail_rate_limited:
+                    if detail_rate_limited or global_target_reached or cancelled_after_page:
                         detail_data = {}
                     else:
                         try:
@@ -1095,6 +1040,14 @@ async def _search_source(source, job, execution):
                                 detail = await invoke(client, detail_tool, {detail_arg: str(identifier)})
                                 detail_data = detail.data
                                 await sync_to_async(_store_source_detail, thread_sensitive=True)(source, identifier, detail_data)
+                        except SearchTargetReached:
+                            # Keep the already returned search record; do not start
+                            # another request after the shared target was reached.
+                            detail_data = {}
+                            global_target_reached = True
+                        except SearchCancelled:
+                            detail_data = {}
+                            cancelled_after_page = True
                         except MCPSourceError as exc:
                             detail_data = {}
                             if source == "neshan" and re.search(r"returned no details|no details for this place", str(exc), re.IGNORECASE):
@@ -1142,6 +1095,10 @@ async def _search_source(source, job, execution):
                 await sync_to_async(execution.save, thread_sensitive=True)(update_fields=["checkpoint"])
                 if detail_rate_limited:
                     break
+                if global_target_reached:
+                    break
+                if cancelled_after_page:
+                    break
                 if next_area < len(scope_points) or next_variant < len(variants):
                     execution.status = SourceExecution.Status.QUEUED
                     execution.completed_at = None
@@ -1149,10 +1106,21 @@ async def _search_source(source, job, execution):
                     return saved
                 if detail_rate_limited:
                     break
-            if saved >= source_budget:
-                break
             if detail_rate_limited:
                 break
+            if global_target_reached:
+                break
+            if cancelled_after_page:
+                break
+    if cancelled_after_page or await sync_to_async(
+        lambda: SearchJob.objects.filter(pk=job.pk, status=SearchJob.Status.CANCELLED).exists(),
+        thread_sensitive=True,
+    )():
+        execution.status = SourceExecution.Status.CANCELLED
+        execution.error_details = "Search cancelled after preserving results from in-flight provider requests."
+        execution.completed_at = timezone.now()
+        await sync_to_async(execution.save, thread_sensitive=True)(update_fields=["status", "error_details", "completed_at"])
+        return saved
     execution.status = SourceExecution.Status.PARTIAL if detail_errors else (
         SourceExecution.Status.LONG_COOLDOWN if execution.error_type == "long_cooldown" else
         SourceExecution.Status.RATE_LIMITED if detail_rate_limited else SourceExecution.Status.COMPLETED
@@ -1170,9 +1138,11 @@ def execute_source(source, job, execution):
     try:
         return asyncio.run(_search_source(source, job, execution))
     except SearchTargetReached:
-        execution.status = SourceExecution.Status.COMPLETED
+        execution.status = SourceExecution.Status.STOPPED
         execution.completed_at = timezone.now()
-        execution.save(update_fields=["status", "completed_at"])
+        execution.error_type = "global_target_reached"
+        execution.error_details = "Global unique mobile target was reached; no further requests were started."
+        execution.save(update_fields=["status", "completed_at", "error_type", "error_details"])
         return 0
     except SearchCancelled:
         execution.status = SourceExecution.Status.CANCELLED

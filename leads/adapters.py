@@ -1,6 +1,5 @@
 """Small, deterministic source adapters. Tool schemas remain the runtime source of truth."""
 
-import math
 import re
 from dataclasses import dataclass
 from django.conf import settings
@@ -165,18 +164,19 @@ def _with_phone_filter(client, tool_name, arguments):
 
 
 def _max_pages(client, tool_name, requested, page_size):
-    """Respect the live page schema and a finite application ceiling."""
+    """Respect only the page range advertised by the live provider schema."""
     tool = client.tools[tool_name]
     schema = getattr(tool, "input_schema", None) or getattr(tool, "inputSchema", None) or {}
     properties = schema.get("properties") or {} if isinstance(schema, dict) else {}
     if "page" not in properties:
         return 1
     page = properties.get("page", {})
-    upper = page.get("maximum", 100) if isinstance(page, dict) else 100
+    upper = page.get("maximum") if isinstance(page, dict) else None
     minimum = page.get("minimum", 1) if isinstance(page, dict) else 1
+    if upper is None:
+        return None
     page_count_limit = int(upper) - int(minimum) + 1
-    target_pages = math.ceil(max(1, settings.SEARCH_MAX_RESULTS) / max(1, page_size))
-    return max(1, min(page_count_limit, int(settings.SEARCH_MAX_PAGES_PER_SOURCE), target_pages))
+    return max(1, page_count_limit)
 
 
 class SourceAdapter:
@@ -210,7 +210,7 @@ class EmallsAdapter(SourceAdapter):
         max_pages = _max_pages(client, search_name, limit, 48)
         truncated = False
         try:
-            end_page = min(max_pages, start_page + settings.SEARCH_PAGES_PER_BATCH - 1)
+            end_page = start_page + settings.SEARCH_PAGES_PER_BATCH - 1
             for page in range(start_page, end_page + 1):
                 search_args = _arguments(client, search_name, {"query": query, "page": page})
                 search_response = (await invoke(client, search_name, search_args)).data
@@ -232,7 +232,12 @@ class EmallsAdapter(SourceAdapter):
                     if not extract_iranian_mobiles(record["_phone_extraction_payload"]):
                         profile_name = tools(client, self.source_id, "detail")
                         profile_args = _arguments(client, profile_name, {"shop_id": int(shop_id) if str(shop_id).isdigit() else str(shop_id)})
-                        profile = (await invoke(client, profile_name, profile_args)).data
+                        try:
+                            profile = (await invoke(client, profile_name, profile_args)).data
+                        except Exception as exc:
+                            if type(exc).__name__ not in {"SearchCancelled", "SearchTargetReached"}:
+                                raise
+                            profile = {}
                         profile_payload = profile if isinstance(profile, (dict, list)) else {"value": profile}
                         record["_source_raw"]["shop_profile"] = profile_payload
                         record["_phone_extraction_payload"] = {"shop": shop, "profile": profile_payload}
@@ -243,17 +248,15 @@ class EmallsAdapter(SourceAdapter):
                     record["_source_city"] = _first(profile_data, "city") or record["_source_city"]
                     record["_source_province"] = _first(profile_data, "province") or record["_source_province"]
                     found.append((record, profile))
-                    if len(found) >= limit:
-                        return AdapterResult(found, True)
                 if len(shops) < 48:
                     break
-                if page == max_pages:
+                if max_pages is not None and page == max_pages:
                     truncated = True
         except MCPSourceError as exc:
             exc.partial_records = found
             exc.truncated = truncated
             raise
-        next_page = page + 1 if page == end_page and page < max_pages and len(shops) >= 48 else None
+        next_page = page + 1 if page == end_page and (max_pages is None or page < max_pages) and len(shops) >= 48 else None
         return AdapterResult(found, bool(next_page) or truncated, next_page)
 
 
