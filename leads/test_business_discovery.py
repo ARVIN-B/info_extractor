@@ -82,6 +82,17 @@ class BusinessDiscoveryV4Tests(TestCase):
         self.assertEqual(_request_body(self.job)["count"], None)
         client.close()
 
+    def test_missing_decision_url_uses_documented_job_decision_route(self):
+        data = {"candidate_url": "https://shop.example/contact", "results": [], "decision_id": "d-fallback"}
+        stream = httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                content=event("url_completed", data, "1") + event("job_completed", {}, "2"))
+        client = self.mock_client(stream)
+        self.run_lane(client)
+        decision = next(req for req in self.requests if "/decisions/" in req.url.path)
+        self.assertEqual(decision.url.path, "/v1/jobs/remote-1/decisions/d-fallback")
+        self.assertEqual(decision.content, b"true")
+        client.close()
+
     def test_target_is_exact_and_decision_is_false_after_reaching_it(self):
         rows = [record("09123456789"), record("09123456780")]
         stream = httpx.Response(200, headers={"content-type": "text/event-stream"},

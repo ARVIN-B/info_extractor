@@ -7,7 +7,7 @@ import threading
 import time
 from datetime import timedelta
 from dataclasses import dataclass, field
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 from django.conf import settings
@@ -94,9 +94,9 @@ def _base_url():
     return value
 
 
-def _resolve_api_url(base_url, returned_url):
+def _resolve_api_url(base_url, returned_url, *, field="job response"):
     if not isinstance(returned_url, str) or not returned_url.strip():
-        raise BusinessDiscoveryError("Business Discovery returned an incomplete job response.")
+        raise BusinessDiscoveryError(f"Business Discovery omitted the required {field} URL.")
     resolved = urljoin(base_url.rstrip("/") + "/", returned_url.strip())
     base, url = urlparse(base_url), urlparse(resolved)
     if (
@@ -157,6 +157,24 @@ def _create_remote_job(client, job, base_url, headers, stats):
             for name in ("events", "status", "result")}
     urls["stop"] = _resolve_api_url(base_url, payload.get("stop_url") or payload.get("stop"))
     return {"job_id": str(remote_id), **urls, "last_event_id": ""}
+
+
+def _decision_api_url(base_url, remote, event_data):
+    """Use the returned URL, or the documented v4 route when only it is omitted."""
+    returned_url = event_data.get("decision_url")
+    if isinstance(returned_url, str) and returned_url.strip():
+        return _resolve_api_url(base_url, returned_url, field="decision_url")
+    decision_id = event_data.get("decision_id")
+    if not isinstance(decision_id, (str, int)) or not str(decision_id).strip():
+        raise BusinessDiscoveryError("Business Discovery url_completed event omitted both decision_url and decision_id.")
+    # v4 documents POST /v1/jobs/{job_id}/decisions/{decision_id}. This
+    # supports deployments that omit the redundant decision_url field.
+    job_id = quote(str(remote.get("job_id") or ""), safe="")
+    encoded_decision_id = quote(str(decision_id), safe="")
+    if not job_id:
+        raise BusinessDiscoveryError("Business Discovery decision cannot be routed because the remote job ID is missing.")
+    canonical = f"/v1/jobs/{job_id}/decisions/{encoded_decision_id}"
+    return _resolve_api_url(base_url, canonical, field="decision_url")
 
 
 def _client_timeout():
@@ -470,7 +488,7 @@ def run_business_discovery_lane(job: SearchJob, execution: SourceExecution) -> i
                                             stats.successful_websites.add(key)
                                         _persist_website_result(job, record, stats)
                                 decision_id = data.get("decision_id")
-                                decision_url = _resolve_api_url(base_url, data.get("decision_url"))
+                                decision_url = _decision_api_url(base_url, remote, data)
                                 should_continue = (
                                     not _is_locally_cancelled(job.pk)
                                     and JobContact.objects.filter(search_job_id=job.pk).count() < job.requested_phone_count

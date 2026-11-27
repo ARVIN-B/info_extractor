@@ -23,6 +23,8 @@ Info Extractor sends `POST /v1/discover` with `keyword`, `province`, and `count:
 
 For every `url_completed` SSE event, including empty results and crawl errors, the lane processes `data.results` and sends a raw JSON Boolean to the returned `decision_url`. It sends `true` while the shared unique-mobile target is unmet and the local job is active, otherwise `false`. The decision ID, URL, Boolean, and event ID are saved before sending. A lost response retries the same Boolean and ID; SSE `Last-Event-ID` advances only after delivery succeeds. A pending decision is replayed from its checkpoint after recovery. Legacy `url_results_found` is not used to count contacts.
 
+If a deployed v4 event includes `decision_id` but omits the redundant `decision_url`, the adapter constructs the documented `/v1/jobs/{job_id}/decisions/{decision_id}` route and applies the same origin validation. If both fields are missing, it reports that event field explicitly.
+
 SSE reconnects use the last committed event ID. When MCP reaches the target while the web lane is waiting, the stop monitor requests a remote graceful stop. The lane continues to a terminal event and reconciles the final result; all writes still pass through the exact target guard.
 
 ## Shared target and completion
