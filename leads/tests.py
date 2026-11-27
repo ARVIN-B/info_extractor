@@ -103,21 +103,65 @@ class PhoneOutputTests(TestCase):
         self.assertEqual(fields["address"], "اصفهان")
         self.assertEqual(fields["description"], "فروش لوازم الکترونیکی")
 
-    def test_emalls_uses_single_direct_shop_call_when_mobile_is_already_available(self):
+    def test_emalls_filters_product_offers_by_city_and_avoids_unneeded_detail(self):
         client = SimpleNamespace(tools={
-            "em_shops": SimpleNamespace(input_schema={"type": "object", "properties": {"query": {"type": "string"}, "page": {"type": "integer", "minimum": 1, "maximum": 50}}, "required": ["query"]}),
+            "em_search": SimpleNamespace(input_schema={"type": "object", "properties": {
+                "query": {"type": "string"}, "page": {"type": "integer", "minimum": 1, "maximum": 50},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 40},
+            }, "required": ["query"]}),
+            "em_offers": SimpleNamespace(input_schema={"type": "object", "properties": {
+                "product_id": {"type": "integer"}, "city": {"type": ["string", "null"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+            }, "required": ["product_id"]}),
             "em_shop": SimpleNamespace(input_schema={"type": "object", "properties": {"shop_id": {"type": "integer"}}, "required": ["shop_id"]}),
         })
         calls = []
 
         async def invoke(_client, name, arguments):
             calls.append((name, arguments))
-            return SimpleNamespace(data={"shops": [{"id": 123, "name": "فروشگاه نمونه", "phone": "09123456789", "website": "https://shop.example"}]})
+            if name == "em_search":
+                return SimpleNamespace(data={"has_next": False, "products": [{"id": 123, "title": "mobile"}]})
+            return SimpleNamespace(data={"offers": [{
+                "shop_id": 456, "shop": "Example Shop", "phone": "09123456789",
+                "city": "Isfahan", "province": "Isfahan",
+            }]})
 
-        result = async_to_sync(EmallsAdapter().discover)(client, invoke, "الکترونیکی", "اصفهان", "اصفهان", 1)
-        self.assertEqual([call[0] for call in calls], ["em_shops"])
-        self.assertEqual(result.records[0][0]["name"], "فروشگاه نمونه")
-        self.assertEqual(result.records[0][0]["website"], "https://shop.example")
+        result = async_to_sync(EmallsAdapter().discover)(client, invoke, "mobile", "Isfahan", "Isfahan", 1)
+        self.assertEqual([call[0] for call in calls], ["em_search", "em_offers"])
+        self.assertEqual(calls[1][1], {"product_id": 123, "city": "Isfahan", "limit": 50})
+        self.assertEqual(result.records[0][0]["name"], "Example Shop")
+        self.assertEqual(result.records[0][0]["_source_city"], "Isfahan")
+        self.assertFalse(any(name == "em_shop" for name, _ in calls))
+
+    def test_emalls_enriches_city_matched_offer_from_shop_profile_when_phone_is_missing(self):
+        client = SimpleNamespace(tools={
+            "em_search": SimpleNamespace(input_schema={"type": "object", "properties": {
+                "query": {"type": "string"}, "page": {"type": "integer", "minimum": 1, "maximum": 50},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 40},
+            }, "required": ["query"]}),
+            "em_offers": SimpleNamespace(input_schema={"type": "object", "properties": {
+                "product_id": {"type": "integer"}, "city": {"type": ["string", "null"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+            }, "required": ["product_id"]}),
+            "em_shop": SimpleNamespace(input_schema={"type": "object", "properties": {"shop_id": {"type": "integer"}}, "required": ["shop_id"]}),
+        })
+        calls = []
+
+        async def invoke(_client, name, arguments):
+            calls.append((name, arguments))
+            if name == "em_search":
+                return SimpleNamespace(data={"has_next": False, "products": [{"id": 123}]})
+            if name == "em_offers":
+                return SimpleNamespace(data={"offers": [{"shop_id": 456, "shop": "Example", "city": "Isfahan"}]})
+            return SimpleNamespace(data={"id": 456, "name": "Example Shop", "phone": "09123456789", "website": "https://example.ir"})
+
+        result = async_to_sync(EmallsAdapter().discover)(client, invoke, "mobile", "", "Isfahan", 1)
+        self.assertEqual([call[0] for call in calls], ["em_search", "em_offers", "em_shop"])
+        self.assertEqual(calls[1][1]["city"], "Isfahan")
+        self.assertEqual(calls[2][1], {"shop_id": 456})
+        self.assertEqual(result.records[0][0]["name"], "Example Shop")
+        self.assertEqual(result.records[0][0]["website"], "https://example.ir")
+        self.assertIn("09123456789", str(result.records[0][0]["_phone_extraction_payload"]))
 
     @override_settings(SOURCE_RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS=75, MCP_DISTRIBUTED_SOURCE_LIMITS=False)
     def test_mcp_429_sets_a_persistent_cooldown_for_later_jobs(self):

@@ -61,6 +61,19 @@ def _records(data):
     return []
 
 
+def _has_next_page(payload, full_page):
+    if isinstance(payload, dict):
+        for key in ("has_next", "has_more"):
+            if isinstance(payload.get(key), bool):
+                return payload[key]
+        for key in ("data", "result", "response"):
+            if isinstance(payload.get(key), dict):
+                value = _has_next_page(payload[key], full_page)
+                if value is not None:
+                    return value
+    return full_page
+
+
 def _record_identity(row):
     for key in ("id", "place_id", "shop_id", "seller_id", "vendor_id", "company_id", "slug", "uuid"):
         value = row.get(key)
@@ -200,10 +213,21 @@ def client_source_tool(client, source_id, role):
 
 class EmallsAdapter(SourceAdapter):
     source_id = "emalls"
-    mode = "direct_shop_search_with_bounded_detail"
+    mode = "city_scoped_product_offers_with_bounded_detail"
 
     async def discover(self, client, invoke, query, city, province, limit, start_page=1):
         tools = client_source_tool
+        search_name = tools(client, self.source_id, "search")
+        offers_name = tools(client, self.source_id, "offers")
+        if search_name in client.tools and offers_name in client.tools:
+            return await self._discover_city_offers(
+                client, invoke, query, city, province, limit, start_page,
+                search_name, offers_name, tools(client, self.source_id, "detail"),
+            )
+        if city or province:
+            raise MCPSourceError("Emalls MCP does not expose city-filtered product offers; refusing an unscoped city search.")
+
+        # Compatibility path for older nationwide MCP schemas only.
         search_name = tools(client, self.source_id, "shops")
         found = []
         seen_shops = set()
@@ -257,6 +281,83 @@ class EmallsAdapter(SourceAdapter):
             exc.truncated = truncated
             raise
         next_page = page + 1 if page == end_page and (max_pages is None or page < max_pages) and len(shops) >= 48 else None
+        return AdapterResult(found, bool(next_page) or truncated, next_page)
+
+    async def _discover_city_offers(
+        self, client, invoke, query, city, province, limit, start_page,
+        search_name, offers_name, detail_name,
+    ):
+        """Search products, then ask Emalls for sellers offering them in the requested area."""
+        search_schema = getattr(client.tools[search_name], "input_schema", None) or {}
+        search_properties = search_schema.get("properties", {}) if isinstance(search_schema, dict) else {}
+        limit_schema = search_properties.get("limit", {}) if isinstance(search_properties, dict) else {}
+        page_size = limit_schema.get("maximum", 40) if isinstance(limit_schema, dict) else 40
+        try:
+            page_size = max(1, min(40, int(page_size)))
+        except (TypeError, ValueError):
+            page_size = 40
+        max_pages = _max_pages(client, search_name, limit, page_size)
+        end_page = start_page + settings.SEARCH_PAGES_PER_BATCH - 1
+        area = city or province
+        found = []
+        seen_products = set()
+        seen_shops = set()
+        page = start_page
+        truncated = False
+
+        try:
+            for page in range(start_page, end_page + 1):
+                search_args = _arguments(client, search_name, {
+                    "query": query, "page": page, "limit": page_size,
+                })
+                search_response = (await invoke(client, search_name, search_args)).data
+                products = _records(search_response)
+                provider_has_next = _has_next_page(search_response, len(products) >= page_size)
+                for product in products:
+                    product_id = _first(product, "product_id", "id")
+                    if not product_id or str(product_id) in seen_products:
+                        continue
+                    seen_products.add(str(product_id))
+                    offers_args = _arguments(client, offers_name, {
+                        "product_id": product_id, "city": area, "limit": 50,
+                    })
+                    offers_response = (await invoke(client, offers_name, offers_args)).data
+                    for offer_index, offer in enumerate(_records(offers_response)):
+                        shop_id = _first(offer, "shop_id", "seller_id", "vendor_id")
+                        stable_id = str(shop_id or f"product:{product_id}:offer:{offer_index}")
+                        if stable_id in seen_shops:
+                            continue
+                        seen_shops.add(stable_id)
+                        record = dict(offer)
+                        if shop_id:
+                            record["_source_id"] = str(shop_id)
+                        record["_source_city"] = _first(offer, "city") or city or ""
+                        record["_source_province"] = _first(offer, "province") or province or ""
+                        record["_source_raw"] = {
+                            "product": product, "offers_response": offers_response, "offer": offer,
+                        }
+                        record["_phone_extraction_payload"] = {"offer": offer}
+                        profile = {}
+                        if shop_id and detail_name in client.tools and not extract_iranian_mobiles(record["_phone_extraction_payload"]):
+                            detail_args = _arguments(client, detail_name, {"shop_id": shop_id})
+                            profile_result = await invoke(client, detail_name, detail_args)
+                            profile = profile_result.data if isinstance(profile_result.data, dict) else {}
+                            record["_source_raw"]["shop_profile"] = profile
+                            record["_phone_extraction_payload"] = {"offer": offer, "profile": profile}
+                        record["name"] = _first(profile, "name", "shop_name", "title") or _first(offer, "shop", "name", "shop_name")
+                        record["website"] = _first(profile, "website", "business_website", "official_website", "web")
+                        found.append((record, profile))
+
+                if provider_has_next is False:
+                    break
+                if provider_has_next and max_pages is not None and page == max_pages:
+                    truncated = True
+        except MCPSourceError as exc:
+            exc.partial_records = found
+            exc.truncated = truncated
+            raise
+
+        next_page = page + 1 if page == end_page and provider_has_next and (max_pages is None or page < max_pages) else None
         return AdapterResult(found, bool(next_page) or truncated, next_page)
 
 

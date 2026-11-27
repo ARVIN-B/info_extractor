@@ -317,6 +317,73 @@ def _status_value(payload):
     return str(value or "").strip().lower()
 
 
+_REMOTE_DIAGNOSTIC_FIELDS = (
+    "reason", "current_stage", "stage", "query_count", "query_index",
+    "discovered_page_count", "processed_page_count", "successful_page_count",
+    "successful_results", "total_unique_mobile_numbers", "queued_url_count",
+    "seen_url_count", "current_batch_index", "current_batch_url_count",
+    "batch_number", "search_exhausted", "search_retry_at",
+)
+
+
+def _remote_diagnostics(payload):
+    """Keep bounded operational metadata only; never copy remote result rows."""
+    if not isinstance(payload, dict):
+        return {}
+    result = {}
+    for key in _REMOTE_DIAGNOSTIC_FIELDS:
+        value = payload.get(key)
+        if isinstance(value, (bool, int, float)):
+            result[key] = value
+        elif isinstance(value, str):
+            result[key] = value[:250]
+    for key in ("warnings", "errors"):
+        values = payload.get(key)
+        if not isinstance(values, list):
+            continue
+        clean = []
+        for item in values[:10]:
+            if isinstance(item, str):
+                clean.append(item[:500])
+            elif isinstance(item, dict):
+                entry = {}
+                for field in ("stage", "message", "error"):
+                    value = item.get(field)
+                    if isinstance(value, (str, int, float)):
+                        entry[field] = str(value)[:500]
+                if entry:
+                    clean.append(entry)
+        result[key] = clean
+    return result
+
+
+def _empty_completion_message(remote):
+    details = remote.get("final_diagnostics") or {}
+    reason = details.get("reason") or (remote.get("terminal_event") or {}).get("reason")
+    discovered = details.get("discovered_page_count")
+    processed = details.get("processed_page_count")
+    warnings = details.get("warnings") or []
+    if reason == "search_exhausted" and discovered == 0:
+        message = "جست‌وجوی وب پایان یافت، اما هیچ وب‌سایت کاندیدی پیدا نشد؛ عبارت‌های جست‌وجوی تنظیم‌شده به پایان رسیدند."
+    elif discovered == 0:
+        message = "جست‌وجوی وب پایان یافت، اما وب‌سایت کاندیدی پیدا نشد."
+    else:
+        message = "جست‌وجوی وب پایان یافت، اما شماره موبایل معتبری برنگرداند."
+    if isinstance(discovered, int):
+        message += f" وب‌سایت‌های کشف‌شده: {discovered}."
+    if isinstance(processed, int):
+        message += f" وب‌سایت‌های بررسی‌شده: {processed}."
+    if reason:
+        message += f" علت پایان سرویس: {str(reason)[:120]}."
+    if warnings:
+        first = warnings[0]
+        if isinstance(first, dict):
+            first = first.get("message") or first.get("error") or ""
+        if first:
+            message += f" هشدار سرویس: {str(first)[:400]}"
+    return message
+
+
 def _save_stats(execution, stats, remote, terminal_state, *, failed=False, cancelled=False):
     execution.request_count = stats.request_count
     execution.result_count = stats.records_received
@@ -337,6 +404,8 @@ def _save_stats(execution, stats, remote, terminal_state, *, failed=False, cance
         "warning_count": stats.warning_count,
         "stop_error": remote.get("stop_error", ""),
         "terminal_state": terminal_state,
+        "terminal_event": _remote_diagnostics(remote.get("terminal_event")),
+        "final": _remote_diagnostics(remote.get("final_diagnostics")),
     }
     execution.diagnostics = diagnostics
     if cancelled:
@@ -359,7 +428,10 @@ def _save_stats(execution, stats, remote, terminal_state, *, failed=False, cance
     else:
         execution.status = SourceExecution.Status.COMPLETED
         execution.error_type = ""
-        execution.error_details = ""
+        execution.error_details = (
+            _empty_completion_message(remote)
+            if stats.records_received == 0 else ""
+        )
     execution.save(update_fields=[
         "request_count", "result_count", "error_count", "completed_at", "diagnostics",
         "status", "error_type", "error_details",
@@ -474,6 +546,8 @@ def run_business_discovery_lane(job: SearchJob, execution: SourceExecution) -> i
                                 _checkpoint_progress(execution, remote, stats, last_event_id)
                                 continue
                             event_type = event.event.strip().lower()
+                            if event_type in {"job_completed", "job_failed", "job_stopped"}:
+                                remote["terminal_event"] = _remote_diagnostics(data)
                             if event_type == "warning":
                                 stats.warning_count += 1
                             if event_type == "url_completed":
@@ -549,6 +623,7 @@ def run_business_discovery_lane(job: SearchJob, execution: SourceExecution) -> i
                 client, "GET", remote["result"], stage="final result", stats=stats,
                 headers={**headers, "Accept": "application/json"},
             )
+            remote["final_diagnostics"] = _remote_diagnostics(final_payload)
             final_status = _status_value(final_payload)
             if final_status and final_status not in _TERMINAL_STATES:
                 raise BusinessDiscoveryError("Business Discovery final result was returned before reaching a terminal state.")

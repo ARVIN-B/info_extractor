@@ -7,7 +7,7 @@ Audit date: 2026-11-17. The catalog below is based on the requested `sepehr071/i
 | Source | Use in this app | Evidence / boundaries |
 |---|---|---|
 | Neshan, Balad | Local places and business contacts | Existing adapters kept; persistent provider cooldown and a local-business fallback group. |
-| Emalls | Product listings to shop profiles | Existing adapter kept; online-shop fallback group. |
+| Emalls | Product listings to shop offers/profiles | Uses `em_search` for products and `em_offers` to filter sellers by city or province, then opens a shop profile only when the offer lacks a phone. `em_shops` itself is a shop-name search and has no location parameter. |
 | Basalam | Marketplace vendors | Existing adapter kept; a vendor listing is not treated as an independent contact unless the source reports it. |
 | Rasmio | Registered-company discovery | Existing public company search kept; no repeated guest profile opens. |
 | Torob 0.2.2 | Direct shop-name/domain discovery with `tb_find_shops` | Installed in `.venv`; live schema checked. Catalog marks it unofficial/read-only; the source says cloud/foreign egress may be blocked. This release uses PolyForm Noncommercial 1.0.0; earlier releases remain MIT per its published terms. |

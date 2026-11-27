@@ -27,6 +27,14 @@ If a deployed v4 event includes `decision_id` but omits the redundant `decision_
 
 SSE reconnects use the last committed event ID. When MCP reaches the target while the web lane is waiting, the stop monitor requests a remote graceful stop. The lane continues to a terminal event and reconciles the final result; all writes still pass through the exact target guard.
 
+## Empty web searches and diagnostics
+
+The web lane's `request_count` counts HTTP calls from Info Extractor to the Business Discovery API (job creation, event stream/reconnects, decisions, status, stop, and final result). It does **not** count the remote service's SearXNG HTTP requests. A low number in this UI therefore does not prove that SearXNG only received that many queries.
+
+The adapter retains a bounded, allow-listed summary of the terminal SSE event and final response: completion reason, discovered/processed/successful page counts, query/batch counters when supplied, and up to ten warnings/errors. It never copies result rows or credentials into this diagnostic summary. When the remote job completes with no records, the source card explains whether no candidate websites were discovered or pages were crawled without a valid mobile number. A normal `search_exhausted` completion remains completed, but is no longer presented without an explanation.
+
+In the currently inspected `business-discovery` main branch, `JobManager._queries_for()` asks for up to 64 query variants, while `search_query_for_round()` currently generates only three distinct strings (base, phone-contact, and official-site variants). The resulting search space may therefore be much narrower than the 64-variant loop suggests. This is an external service search-strategy limitation; changing Info Extractor cannot add remote SearXNG queries. Increase and test the distinct query strategy in the Business Discovery repository, then deploy that service separately. The remote service currently does not report all SearXNG page requests in its public job summary, so detailed per-query search counts require an API-side change as well.
+
 ## Shared target and completion
 
 The target counts unique valid Iranian mobiles in `JobContact`, normalized to `09XXXXXXXXX`. Writes from all four lanes are serialized per job, recheck the current count inside a transaction, and reject a new contact after the requested number. Duplicate numbers remain deduplicated. Business and evidence records can still retain source context. A job completes successfully only at its requested count; otherwise it reports partial/failure when all sources are exhausted or permanently unavailable.

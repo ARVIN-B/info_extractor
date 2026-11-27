@@ -138,6 +138,30 @@ class BusinessDiscoveryV4Tests(TestCase):
         self.assertEqual(_records_from_result({"websites": [{"number": "09123456789"}]}), [])
         self.assertEqual(list(iter_sse_events(["id: 7", "event: job_stopped", 'data: {"status":"stopped"}', ""]))[0].event_id, "7")
 
+    def test_empty_search_completion_preserves_remote_reason_and_counts(self):
+        terminal = {"reason": "search_exhausted", "successful_results": 0, "processed_page_count": 0}
+        stream = httpx.Response(
+            200, headers={"content-type": "text/event-stream"},
+            content=event("job_completed", terminal, "1"),
+        )
+        final = {
+            "status": "completed", "reason": "search_exhausted",
+            "discovered_page_count": 0, "processed_page_count": 0,
+            "successful_page_count": 0, "warnings": [{"message": "All search queries exhausted."}],
+            "errors": [], "results": [],
+        }
+        client = self.mock_client(stream, final=final)
+        self.run_lane(client)
+        self.execution.refresh_from_db()
+        self.assertEqual(self.execution.status, SourceExecution.Status.COMPLETED)
+        self.assertIn("وب‌سایت کاندیدی پیدا نشد", self.execution.error_details)
+        self.assertIn("search_exhausted", self.execution.error_details)
+        metrics = self.execution.diagnostics["business_discovery"]
+        self.assertEqual(metrics["terminal_event"]["reason"], "search_exhausted")
+        self.assertEqual(metrics["final"]["discovered_page_count"], 0)
+        self.assertEqual(metrics["final"]["warnings"][0]["message"], "All search queries exhausted.")
+        client.close()
+
     def test_saved_pending_decision_is_replayed_and_then_advances_cursor(self):
         remote = {"job_id": "remote-1", "pending_decision": {
             "decision_id": "d-restart", "decision_url": "http://discovery.test/v1/decisions/d-restart",

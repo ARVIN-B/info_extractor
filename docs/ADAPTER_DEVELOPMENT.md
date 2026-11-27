@@ -27,4 +27,6 @@
 
 Neshan, Balad, Emalls, and the Business Discovery web lane are submitted together to a four-worker pool. The global unique-mobile target is checked before starting each new provider request. Full responses already in flight are saved even if they cross that target. MCP pagination follows provider response/schema boundaries; application call/page/result quotas are not used to divide work. Provider rate limits and bounded transient retries remain active.
 
+Emalls has no city parameter on `em_shops`; that tool searches shop-name fragments. For category searches, use `em_search` to find products and pass the requested city or province to `em_offers`, then enrich returned shop IDs with `em_shop` only when contact data is missing. Never treat `em_shops` results as city-scoped.
+
 The remote web adapter follows the Business Discovery API v2 contract; see [BUSINESS_DISCOVERY.md](BUSINESS_DISCOVERY.md) for `count: null`, durable SSE, URL-atomic batches, and graceful stop behavior.
