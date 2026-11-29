@@ -1,5 +1,7 @@
 ﻿# New Update 8 Implementation Plan
 
+> Historical implementation record. Business Discovery API v3 supersedes the v4 URL-decision workflow in this plan; the current contract is documented in [BUSINESS_DISCOVERY.md](BUSINESS_DISCOVERY.md).
+
 ## Assessment
 - [x] Read the full update and inspect the current four-lane design, Business Discovery adapter, MCP retry/cooldown flow, persistence models, and recovery logic.
 - [x] Verify the current Business Discovery v4 contract: `url_completed` always needs a durable, idempotent Boolean decision.

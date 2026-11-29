@@ -16,4 +16,4 @@
 
 `JobContact` holds only canonical unique mobile numbers up to the requested target. When a source receives a temporary limit, it persists the exact checkpoint and cooldown, then waits independently. Celery beat periodically requeues jobs whose cooldown has expired; completed lanes remain completed. Permanent authentication, schema, or configuration failures do not retry indefinitely.
 
-Business Discovery v4 uses an automatic approval decision after every `url_completed` event. The lane stores and retries an idempotent decision and resumes SSE from the last committed event. See [BUSINESS_DISCOVERY.md](BUSINESS_DISCOVERY.md) for configuration and recovery details.
+Business Discovery API v3 streams saved numbers through `number_found`, which Info stores immediately before committing the SSE cursor. `url_completed` is used for aggregate reconciliation without an approval decision. Target completion and cancellation use the remote stop endpoint. See [BUSINESS_DISCOVERY.md](BUSINESS_DISCOVERY.md) for configuration and recovery details.

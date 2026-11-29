@@ -73,7 +73,7 @@ test -f .env || cp .env.example .env
 - `WEB_SEARCH_MAX_RESULTS`, `WEB_SEARCH_MAX_DOMAINS`: سقف نتایج و دامنه‌ها.
 - `WEB_CRAWL_MAX_PAGES_PER_DOMAIN`, `WEB_CRAWL_MAX_DEPTH`, `WEB_CRAWL_CONCURRENCY`, `WEB_CRAWL_TIMEOUT`, `WEB_SEARCH_TIMEOUT`: محدودیت منابع وب.
 - `BUSINESS_DISCOVERY_ENABLED`, `BUSINESS_DISCOVERY_BASE_URL`, `BUSINESS_DISCOVERY_API_KEY`: انتخاب و احراز هویت provider وب remote؛ کلید فقط در environment خصوصی قرار بگیرد.
-- `BUSINESS_DISCOVERY_CONNECT_TIMEOUT`, `BUSINESS_DISCOVERY_READ_TIMEOUT`, `BUSINESS_DISCOVERY_MAX_RECONNECTS`: timeout و سقف reconnect SSE.
+- `BUSINESS_DISCOVERY_CONNECT_TIMEOUT`, `BUSINESS_DISCOVERY_READ_TIMEOUT`: timeoutهای اتصال؛ retry خطاهای موقت با backoff و `Retry-After` ادامه پیدا می‌کند و سقف ثابت reconnect ندارد.
 - `SEARCH_MAX_CONTACTS`: حداکثر هدف مجاز هر جست‌وجو.
 - `ENABLED_MCP_SOURCES`: فقط `neshan,balad,emalls` پذیرفته می‌شود.
 - `REDIS_URL` و `CELERY_BROKER_URL`: آدرس Redis و broker صف.
@@ -101,8 +101,8 @@ test -f .env || cp .env.example .env
 
 ## Search continuation and exact result target
 
-Searches run four concurrent lanes: Neshan, Balad, Emalls, and Business Discovery v4. A job succeeds only after it stores the requested number of unique valid Iranian mobile numbers. A per-job serialized aggregation guard prevents concurrent lanes from exceeding that count.
+Searches run four concurrent lanes: Neshan, Balad, Emalls, and Business Discovery API v3. A job succeeds only after it stores the requested number of unique valid Iranian mobile numbers. A per-job serialized aggregation guard prevents concurrent lanes from exceeding that count.
 
-Business Discovery requires an automatic raw Boolean decision for every `url_completed` event. Pending decisions and SSE cursors are checkpointed so a worker can safely retry the same decision after a restart. See [docs/BUSINESS_DISCOVERY.md](docs/BUSINESS_DISCOVERY.md).
+Business Discovery API v3 streams saved numbers through `number_found`; Info persists each number before committing its SSE cursor. `url_completed` is an aggregate/reconciliation event and requires no Boolean decision. Target completion or cancellation calls the remote stop endpoint. See [docs/BUSINESS_DISCOVERY.md](docs/BUSINESS_DISCOVERY.md).
 
 Recoverable MCP rate limits pause only the affected lane. SearchJob remains running and stores its next resume time; Celery beat requeues due jobs without restarting completed sources. Apply the new migration with `python manage.py migrate`, and run both Celery worker and beat in production. Regression tests use mocks and do not verify live provider availability.

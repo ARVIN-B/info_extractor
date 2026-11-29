@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import threading
 import time
+from email.utils import parsedate_to_datetime
 from datetime import timedelta
 from dataclasses import dataclass, field
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from django.conf import settings
-from django.db import transaction
+from django.db import DatabaseError
 from django.utils import timezone
 
 from .models import JobContact, SearchJob, SourceExecution
@@ -24,10 +26,11 @@ _TERMINAL_STATES = {"completed", "complete", "failed", "cancelled", "canceled", 
 
 
 class BusinessDiscoveryError(RuntimeError):
-    def __init__(self, message, *, status_code=None, rate_limited=False):
+    def __init__(self, message, *, status_code=None, rate_limited=False, retry_after_seconds=None):
         super().__init__(message)
         self.status_code = status_code
         self.rate_limited = rate_limited
+        self.retry_after_seconds = retry_after_seconds
 
 
 @dataclass
@@ -50,7 +53,9 @@ class LaneStats:
     contacts_created: int = 0
     records_received: int = 0
     duplicates: int = 0
+    processed_number_hashes: set[str] = field(default_factory=set)
     stop_lock: object = field(default_factory=threading.Lock, repr=False)
+    checkpoint_lock: object = field(default_factory=threading.Lock, repr=False)
 
 
 def iter_sse_events(lines):
@@ -107,15 +112,46 @@ def _resolve_api_url(base_url, returned_url, *, field="job response"):
     return resolved
 
 
+def _retry_after_seconds(response):
+    value = response.headers.get("Retry-After", "")
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        try:
+            return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
 def _api_error(stage, response):
     code = response.status_code
+    retry_after = _retry_after_seconds(response)
     if code in {401, 403}:
         message = f"Business Discovery rejected authentication/configuration during {stage} (HTTP {code})."
     elif code == 429:
         message = f"Business Discovery rate limited {stage} (HTTP 429)."
     else:
         message = f"Business Discovery failed during {stage} (HTTP {code})."
-    return BusinessDiscoveryError(message, status_code=code, rate_limited=(code == 429))
+    return BusinessDiscoveryError(
+        message, status_code=code, rate_limited=(code == 429), retry_after_seconds=retry_after,
+    )
+
+
+def _is_retryable_error(exc):
+    return (
+        exc.status_code in {408, 425, 429}
+        or (exc.status_code is not None and 500 <= exc.status_code <= 599)
+        or exc.status_code is None
+    )
+
+
+def _retry_delay(attempt, exc=None):
+    retry_after = getattr(exc, "retry_after_seconds", None)
+    if retry_after is not None:
+        return max(float(retry_after), 0.1)
+    return min(60.0, 2.0 ** min(max(int(attempt), 0), 6)) * random.uniform(0.8, 1.2)
 
 
 def _json_request(client, method, url, *, stage, stats, **kwargs):
@@ -129,10 +165,32 @@ def _json_request(client, method, url, *, stage, stats, **kwargs):
     try:
         payload = response.json()
     except ValueError:
-        raise BusinessDiscoveryError(f"Business Discovery returned malformed JSON during {stage}.") from None
+        raise BusinessDiscoveryError(
+            f"Business Discovery returned malformed JSON during {stage}.", status_code=response.status_code,
+        ) from None
     if not isinstance(payload, dict):
-        raise BusinessDiscoveryError(f"Business Discovery returned an unexpected response during {stage}.")
+        raise BusinessDiscoveryError(
+            f"Business Discovery returned an unexpected response during {stage}.", status_code=response.status_code,
+        )
     return payload
+
+
+def _retrying_json_request(client, method, url, *, stage, stats, execution, remote, **kwargs):
+    attempt = 0
+    while True:
+        try:
+            return _json_request(client, method, url, stage=stage, stats=stats, **kwargs)
+        except BusinessDiscoveryError as exc:
+            if not _is_retryable_error(exc):
+                raise
+            attempt += 1
+            remote["transient_retry_count"] = int(remote.get("transient_retry_count", 0)) + 1
+            remote["last_transient_error"] = f"HTTP {exc.status_code}" if exc.status_code else type(exc).__name__
+            delay = _retry_delay(attempt - 1, exc)
+            remote["last_retry_after"] = (timezone.now() + timedelta(seconds=delay)).isoformat()
+            _checkpoint_progress(execution, remote, stats)
+            logger.warning("Business Discovery %s failed; retrying in %.1f seconds (%s)", stage, delay, type(exc).__name__)
+            time.sleep(delay)
 
 
 def _request_body(job):
@@ -140,15 +198,18 @@ def _request_body(job):
     return {"keyword": job.trade_name, "province": province, "count": None}
 
 
-def _create_remote_job(client, job, base_url, headers, stats):
+def _create_remote_job(client, job, base_url, headers, stats, execution=None):
     import hashlib
 
     idempotency_key = hashlib.sha256(f"info-extractor:{job.pk}".encode("utf-8")).hexdigest()
-    payload = _json_request(
-        client, "POST", f"{base_url}/v1/discover", stage="job creation", stats=stats,
-        headers={**headers, "Idempotency-Key": idempotency_key}, json=_request_body(job),
-    )
-    if payload.get("schema_version") not in (None, 2, 4):
+    request = _retrying_json_request if execution is not None else _json_request
+    kwargs = {"stage": "job creation", "stats": stats,
+              "headers": {**headers, "Idempotency-Key": idempotency_key}, "json": _request_body(job)}
+    if execution is not None:
+        kwargs.update(execution=execution, remote={})
+    payload = request(client, "POST", f"{base_url}/v1/discover", **kwargs)
+    schema_version = payload.get("schema_version")
+    if schema_version not in (None, 2, 3, 4):
         raise BusinessDiscoveryError("Business Discovery returned an unsupported API schema version.")
     remote_id = payload.get("job_id")
     if not isinstance(remote_id, (str, int)) or not str(remote_id).strip():
@@ -156,25 +217,7 @@ def _create_remote_job(client, job, base_url, headers, stats):
     urls = {name: _resolve_api_url(base_url, payload.get(f"{name}_url"))
             for name in ("events", "status", "result")}
     urls["stop"] = _resolve_api_url(base_url, payload.get("stop_url") or payload.get("stop"))
-    return {"job_id": str(remote_id), **urls, "last_event_id": ""}
-
-
-def _decision_api_url(base_url, remote, event_data):
-    """Use the returned URL, or the documented v4 route when only it is omitted."""
-    returned_url = event_data.get("decision_url")
-    if isinstance(returned_url, str) and returned_url.strip():
-        return _resolve_api_url(base_url, returned_url, field="decision_url")
-    decision_id = event_data.get("decision_id")
-    if not isinstance(decision_id, (str, int)) or not str(decision_id).strip():
-        raise BusinessDiscoveryError("Business Discovery url_completed event omitted both decision_url and decision_id.")
-    # v4 documents POST /v1/jobs/{job_id}/decisions/{decision_id}. This
-    # supports deployments that omit the redundant decision_url field.
-    job_id = quote(str(remote.get("job_id") or ""), safe="")
-    encoded_decision_id = quote(str(decision_id), safe="")
-    if not job_id:
-        raise BusinessDiscoveryError("Business Discovery decision cannot be routed because the remote job ID is missing.")
-    canonical = f"/v1/jobs/{job_id}/decisions/{encoded_decision_id}"
-    return _resolve_api_url(base_url, canonical, field="decision_url")
+    return {"job_id": str(remote_id), "schema_version": schema_version, **urls, "last_event_id": ""}
 
 
 def _client_timeout():
@@ -194,57 +237,49 @@ def _checkpoint(execution, remote):
 
 
 def _checkpoint_progress(execution, remote, stats, event_id=None):
-    if event_id is not None:
-        remote["last_event_id"] = event_id
-    remote["progress"] = {
-        "request_count": stats.request_count,
-        "event_count": stats.event_count,
-        "reconnect_count": stats.reconnect_count,
-        "malformed_event_count": stats.malformed_event_count,
-        "contact_error_count": stats.contact_error_count,
-        "warning_count": stats.warning_count,
-        "valid_numbers_seen": stats.valid_numbers_seen,
-        "contacts_created": stats.contacts_created,
-        "records_received": stats.records_received,
-        "duplicates": stats.duplicates,
-        "successful_websites": sorted(stats.successful_websites),
-    }
-    _checkpoint(execution, remote)
+    with stats.checkpoint_lock:
+        if event_id is not None:
+            remote["last_event_id"] = event_id
+        remote["progress"] = {
+            "request_count": stats.request_count,
+            "event_count": stats.event_count,
+            "reconnect_count": stats.reconnect_count,
+            "malformed_event_count": stats.malformed_event_count,
+            "contact_error_count": stats.contact_error_count,
+            "warning_count": stats.warning_count,
+            "valid_numbers_seen": stats.valid_numbers_seen,
+            "contacts_created": stats.contacts_created,
+            "records_received": stats.records_received,
+            "duplicates": stats.duplicates,
+            "successful_websites": sorted(stats.successful_websites),
+            "processed_number_hashes": sorted(stats.processed_number_hashes),
+        }
+        _checkpoint(execution, remote)
 
 
-def _deliver_pending_decision(client, execution, remote, headers, stats):
+def _migrate_pending_decision(client, execution, remote, headers, stats):
+    """Translate a v4 checkpoint to automatic execution without losing its cursor."""
     pending = remote.get("pending_decision")
     if not isinstance(pending, dict):
         return
-    decision_url = _resolve_api_url(_base_url(), pending.get("decision_url"))
-    value = bool(pending.get("value"))
-    decision_id = str(pending.get("decision_id") or "")
-    if not decision_id:
-        raise BusinessDiscoveryError("Business Discovery url_completed event omitted decision_id.")
-    body = b"true" if value else b"false"
-    for attempt in range(5):
-        try:
-            stats.request_count += 1
-            response = client.post(
-                decision_url, content=body,
-                headers={**headers, "Content-Type": "application/json", "Idempotency-Key": decision_id},
-            )
-            if response.status_code >= 400:
-                raise _api_error("URL approval decision", response)
-            break
-        except (httpx.TransportError, BusinessDiscoveryError) as exc:
-            if isinstance(exc, BusinessDiscoveryError) and exc.status_code in {400, 401, 403, 404, 409}:
-                raise
-            if attempt == 4:
-                raise BusinessDiscoveryError(
-                    f"Business Discovery decision delivery is pending durable retry ({type(exc).__name__}).",
-                    rate_limited=True,
-                ) from None
-            time.sleep(min(2 ** attempt, 8))
     event_id = str(pending.get("event_id") or "")
-    if not value:
-        # A false URL decision is itself the graceful stop instruction.
-        remote["stop_requested"] = True
+    if not bool(pending.get("value")):
+        if remote.get("stop_retry_disabled"):
+            raise BusinessDiscoveryError("The saved stop request cannot be retried because the remote API rejected it permanently.")
+        while True:
+            retry_after = remote.get("stop_retry_after")
+            if isinstance(retry_after, (int, float)) and retry_after > time.time():
+                time.sleep(retry_after - time.time())
+            delay = _attempt_remote_stop(client, execution, remote, headers, stats, execution.search_job_id)
+            if delay is None:
+                break
+            if delay < 0:
+                raise BusinessDiscoveryError(
+                    "Could not translate the saved stop decision; the checkpoint remains available for recovery."
+                )
+            time.sleep(delay)
+    # A legacy true decision is safe to retire: its URL results were persisted
+    # before the pending decision was checkpointed by the old client.
     remote.pop("pending_decision", None)
     if event_id:
         remote["last_event_id"] = event_id
@@ -260,7 +295,7 @@ def _site_key(url):
 
 
 def _records_from_result(payload):
-    """Read the v4 authoritative flat result collection."""
+    """Read the API's authoritative flat result collection."""
     if not isinstance(payload, dict):
         return []
     root = payload.get("result") if isinstance(payload.get("result"), dict) else payload
@@ -271,41 +306,113 @@ def _records_from_result(payload):
 
 
 def _persist_website_result(job, record, stats):
-    """Persist one v4 URL result while enforcing the shared exact target."""
+    """Persist one remote record once, using the shared exact-target aggregator."""
     website_url = record.get("website_url") or ""
     website = _root_website(website_url)
     business_name = str(record.get("business_name") or record.get("name") or record.get("page_title") or "")[:255]
     address = str(record.get("address") or "")[:2000]
     description = short_business_description(record.get("description") or record.get("page_description") or "", 1000)
-    stats.records_received += 1
     normalized = normalize_iranian_mobile(record.get("number"))
     if not normalized:
         return
-    stats.valid_numbers_seen += 1
+    import hashlib
+
+    number_hash = hashlib.sha256(normalized.encode("ascii")).hexdigest()
+    if number_hash in stats.processed_number_hashes:
+        return
     source_url = record.get("source_url", "")
     source_url = source_url if isinstance(source_url, str) and _public_http_url(source_url) else ""
-    try:
-        contact, created = persist_job_contact(
-            job, normalized, source_name="web", defaults={
-                "website": website, "evidence_url": source_url[:1000],
-                "business_name": business_name, "address": address,
-                "description": description,
-            },
-        )
-        stats.contacts_created += int(created)
-        stats.duplicates += int(contact is not None and not created)
-    except Exception:
-        stats.contact_error_count += 1
-        logger.warning("Could not persist one Business Discovery contact for job %s", job.pk)
+    contact, created = persist_job_contact(
+        job, normalized, source_name="web", defaults={
+            "website": website, "evidence_url": source_url[:1000],
+            "business_name": business_name, "address": address,
+            "description": description,
+        },
+    )
+    stats.processed_number_hashes.add(number_hash)
+    stats.records_received += 1
+    stats.valid_numbers_seen += 1
+    stats.contacts_created += int(created)
+    stats.duplicates += int(contact is not None and not created)
+    return contact, created
 
 
-def _request_remote_stop(client, remote, headers, stats):
+def _request_remote_stop(client, execution, remote, headers, stats):
     with stats.stop_lock:
         if remote.get("stop_requested"):
-            return
-        _json_request(client, "POST", remote["stop"], stage="graceful stop", stats=stats,
-                      headers={**headers, "Accept": "application/json"})
+            return True
+        stats.request_count += 1
+        try:
+            response = client.post(
+                remote["stop"], headers={**headers, "Accept": "application/json"},
+            )
+        except httpx.TransportError as exc:
+            raise BusinessDiscoveryError(
+                f"Business Discovery connection failed during graceful stop ({type(exc).__name__})."
+            ) from None
+        if response.status_code >= 400:
+            raise _api_error("graceful stop", response)
+        if response.status_code != 202:
+            raise BusinessDiscoveryError(
+                f"Business Discovery returned HTTP {response.status_code} instead of 202 for graceful stop.",
+                status_code=response.status_code,
+            )
+        try:
+            payload = response.json()
+        except ValueError:
+            raise BusinessDiscoveryError(
+                "Business Discovery returned malformed JSON for graceful stop.", status_code=202,
+            ) from None
+        if not isinstance(payload, dict):
+            raise BusinessDiscoveryError(
+                "Business Discovery returned an unexpected graceful-stop response.", status_code=202,
+            )
+        status = _status_value(payload)
+        if payload.get("stop_requested") is not True and status not in _TERMINAL_STATES:
+            raise BusinessDiscoveryError(
+                "Business Discovery did not confirm that the stop request was accepted.", status_code=202,
+            )
+        # HTTP 202 acknowledges the request; only a later SSE/status response
+        # confirms that remote processing has actually reached a terminal state.
         remote["stop_requested"] = True
+        remote["stop_response_status"] = status
+        remote["stop_requested_at"] = timezone.now().isoformat()
+        remote.pop("stop_retry_after", None)
+        remote.pop("stop_error", None)
+        _checkpoint_progress(execution, remote, stats)
+        return True
+
+
+def _attempt_remote_stop(client, execution, remote, headers, stats, job_id):
+    if remote.get("stop_requested"):
+        return None
+    if remote.get("stop_retry_disabled"):
+        return -1
+    retry_after = remote.get("stop_retry_after")
+    if isinstance(retry_after, (int, float)) and retry_after > time.time():
+        return retry_after - time.time()
+    attempt = int(remote.get("stop_attempts", 0))
+    remote["stop_attempts"] = attempt + 1
+    try:
+        _request_remote_stop(client, execution, remote, headers, stats)
+        return None
+    except BusinessDiscoveryError as exc:
+        remote["stop_error"] = f"HTTP {exc.status_code}" if exc.status_code else type(exc).__name__
+        if not _is_retryable_error(exc):
+            remote.pop("stop_retry_after", None)
+            remote["stop_retry_disabled"] = True
+            _checkpoint_progress(execution, remote, stats)
+            stats.warning_count += 1
+            logger.error("Business Discovery stop request for job %s failed permanently (%s)", job_id, remote["stop_error"])
+            return -1
+        delay = _retry_delay(attempt, exc)
+        remote["stop_retry_after"] = time.time() + delay
+        _checkpoint_progress(execution, remote, stats)
+        logger.warning(
+            "Business Discovery stop request for job %s failed; retrying in %.1f seconds (%s)",
+            job_id, delay, type(exc).__name__,
+        )
+        return delay
 
 
 def _status_value(payload):
@@ -318,11 +425,21 @@ def _status_value(payload):
 
 
 _REMOTE_DIAGNOSTIC_FIELDS = (
-    "reason", "current_stage", "stage", "query_count", "query_index",
+    "status", "reason", "completion_reason", "current_stage", "current_phase", "stage", "query_count", "query_index",
+    "current_query", "current_query_index", "next_search_page", "retry_at", "last_checkpoint_at",
     "discovered_page_count", "processed_page_count", "successful_page_count",
     "successful_results", "total_unique_mobile_numbers", "queued_url_count",
-    "seen_url_count", "current_batch_index", "current_batch_url_count",
-    "batch_number", "search_exhausted", "search_retry_at",
+    "seen_url_count", "current_batch_index", "current_batch_url_count", "batch_url_count",
+    "batch_processed_count", "batch_failed_count", "batch_size", "batch_number",
+    "search_exhausted", "stop_requested", "stop_attempts", "stop_response_status",
+    "stop_requested_at", "stop_retry_after", "stop_retry_disabled", "stop_error",
+    "transient_retry_count", "last_transient_error", "last_retry_after",
+)
+
+_SEARCH_DIAGNOSTIC_FIELDS = (
+    "query_count", "queries_attempted", "queries_consumed", "queries_exhausted",
+    "current_query_index", "search_exhausted", "pages", "raw_results", "valid_urls",
+    "new_urls", "duplicate_urls", "rejected_urls",
 )
 
 
@@ -337,6 +454,46 @@ def _remote_diagnostics(payload):
             result[key] = value
         elif isinstance(value, str):
             result[key] = value[:250]
+    search = payload.get("search_diagnostics")
+    if isinstance(search, dict):
+        result["search_diagnostics"] = {
+            key: value for key, value in search.items()
+            if key in _SEARCH_DIAGNOSTIC_FIELDS and isinstance(value, (bool, int, float, str))
+        }
+    query_diagnostics = payload.get("query_diagnostics")
+    if isinstance(query_diagnostics, dict):
+        queries = {}
+        for index, (query, details) in enumerate(query_diagnostics.items()):
+            if index >= 20:
+                break
+            if not isinstance(query, str) or not isinstance(details, dict):
+                continue
+            safe = {}
+            for key in ("status", "next_page", "exhausted", "last_error", "retry_at"):
+                value = details.get(key)
+                if isinstance(value, (bool, int, float, str)):
+                    safe[key] = str(value)[:300] if isinstance(value, str) else value
+            totals = details.get("totals")
+            if isinstance(totals, dict):
+                safe["totals"] = {key: value for key, value in totals.items()
+                                  if key in _SEARCH_DIAGNOSTIC_FIELDS and isinstance(value, (bool, int, float))}
+            queries[query[:200]] = safe
+        result["query_diagnostics"] = queries
+    memory = payload.get("memory_pause")
+    if isinstance(memory, dict):
+        safe_memory = {}
+        for key in ("reason", "paused_at"):
+            value = memory.get(key)
+            if isinstance(value, (str, int, float)):
+                safe_memory[key] = str(value)[:300] if isinstance(value, str) else value
+        snapshot = memory.get("snapshot")
+        if isinstance(snapshot, dict):
+            safe_memory["snapshot"] = {
+                key: value for key, value in snapshot.items()
+                if key in {"host_available_mb", "cgroup_current_mb", "cgroup_limit_mb", "budget_mb", "available_floor_mb", "under_pressure"}
+                and isinstance(value, (bool, int, float, type(None)))
+            }
+        result["memory_pause"] = safe_memory
     for key in ("warnings", "errors"):
         values = payload.get(key)
         if not isinstance(values, list):
@@ -362,32 +519,39 @@ def _empty_completion_message(remote):
     reason = details.get("reason") or (remote.get("terminal_event") or {}).get("reason")
     discovered = details.get("discovered_page_count")
     processed = details.get("processed_page_count")
+    search = details.get("search_diagnostics") or {}
     warnings = details.get("warnings") or []
     if reason == "search_exhausted" and discovered == 0:
-        message = "جست‌وجوی وب پایان یافت، اما هیچ وب‌سایت کاندیدی پیدا نشد؛ عبارت‌های جست‌وجوی تنظیم‌شده به پایان رسیدند."
+        message = "Web discovery exhausted its search space without finding candidate websites."
     elif discovered == 0:
-        message = "جست‌وجوی وب پایان یافت، اما وب‌سایت کاندیدی پیدا نشد."
+        message = "Web discovery finished without finding candidate websites."
     else:
-        message = "جست‌وجوی وب پایان یافت، اما شماره موبایل معتبری برنگرداند."
+        message = "Web discovery finished without returning a valid mobile number."
     if isinstance(discovered, int):
-        message += f" وب‌سایت‌های کشف‌شده: {discovered}."
+        message += f" Discovered websites: {discovered}."
     if isinstance(processed, int):
-        message += f" وب‌سایت‌های بررسی‌شده: {processed}."
+        message += f" Crawled websites: {processed}."
+    for key, label in (("queries_attempted", "queries"), ("pages", "search pages"), ("raw_results", "raw search results")):
+        value = search.get(key)
+        if isinstance(value, int):
+            message += f" {label}: {value}."
     if reason:
-        message += f" علت پایان سرویس: {str(reason)[:120]}."
+        message += f" Remote completion reason: {str(reason)[:120]}."
     if warnings:
         first = warnings[0]
         if isinstance(first, dict):
             first = first.get("message") or first.get("error") or ""
         if first:
-            message += f" هشدار سرویس: {str(first)[:400]}"
+            message += f" Remote warning: {str(first)[:400]}"
     return message
 
 
 def _save_stats(execution, stats, remote, terminal_state, *, failed=False, cancelled=False):
     execution.request_count = stats.request_count
     execution.result_count = stats.records_received
-    execution.error_count = stats.malformed_event_count + stats.contact_error_count + int(failed)
+    execution.error_count = stats.malformed_event_count + stats.contact_error_count + int(
+        failed or bool(remote.get("stop_retry_disabled"))
+    )
     execution.completed_at = timezone.now()
     diagnostics = dict(execution.diagnostics or {})
     diagnostics["business_discovery"] = {
@@ -403,8 +567,17 @@ def _save_stats(execution, stats, remote, terminal_state, *, failed=False, cance
         "contact_error_count": stats.contact_error_count,
         "warning_count": stats.warning_count,
         "stop_error": remote.get("stop_error", ""),
+        "stop_requested": bool(remote.get("stop_requested")),
+        "stop_attempts": int(remote.get("stop_attempts", 0)),
+        "stop_response_status": remote.get("stop_response_status", ""),
+        "stop_retry_after": remote.get("stop_retry_after"),
+        "transient_retry_count": int(remote.get("transient_retry_count", 0)),
+        "last_transient_error": remote.get("last_transient_error", ""),
+        "last_retry_after": remote.get("last_retry_after", ""),
         "terminal_state": terminal_state,
         "terminal_event": _remote_diagnostics(remote.get("terminal_event")),
+        "latest_event": _remote_diagnostics(remote.get("latest_event")),
+        "latest_status": _remote_diagnostics(remote.get("latest_status")),
         "final": _remote_diagnostics(remote.get("final_diagnostics")),
     }
     execution.diagnostics = diagnostics
@@ -412,10 +585,25 @@ def _save_stats(execution, stats, remote, terminal_state, *, failed=False, cance
         execution.status = SourceExecution.Status.CANCELLED
         execution.error_type = ""
         execution.error_details = ""
+    elif remote.get("stop_retry_disabled"):
+        has_contacts = JobContact.objects.filter(search_job_id=execution.search_job_id).exists()
+        execution.status = SourceExecution.Status.PARTIAL if has_contacts else SourceExecution.Status.FAILED
+        execution.error_type = "business_discovery_config"
+        execution.error_details = "Business Discovery rejected the graceful stop request; check API credentials and stop endpoint configuration."
     elif terminal_state == "stopped":
         execution.status = SourceExecution.Status.STOPPED
-        execution.error_type = "global_target_reached"
-        execution.error_details = "Remote discovery stopped gracefully after the global unique-mobile target was reached."
+        target_reached = JobContact.objects.filter(search_job_id=execution.search_job_id).count() >= execution.search_job.requested_phone_count
+        terminal_event = remote.get("terminal_event") or {}
+        final_result = remote.get("final_diagnostics") or {}
+        stop_reason = terminal_event.get("reason") or final_result.get("reason") or final_result.get("completion_reason")
+        execution.error_type = "global_target_reached" if target_reached else "remote_stopped"
+        execution.error_details = (
+            "Remote discovery stopped after the global unique-mobile target was reached."
+            if target_reached else (
+                f"Remote discovery stopped before the target was reached (reason: {str(stop_reason)[:160]})."
+                if stop_reason else "Remote discovery stopped before the target was reached."
+            )
+        )
     elif failed:
         execution.status = SourceExecution.Status.PARTIAL if JobContact.objects.filter(search_job_id=execution.search_job_id).exists() else SourceExecution.Status.FAILED
         execution.error_type = "remote_job_failed" if terminal_state in {"failed", "cancelled", "canceled"} else "remote_job_incomplete"
@@ -482,15 +670,17 @@ def run_business_discovery_lane(job: SearchJob, execution: SourceExecution) -> i
                 stats.contacts_created = max(0, int(progress.get("contacts_created", 0)))
                 stats.records_received = max(0, int(progress.get("records_received", 0)))
                 stats.duplicates = max(0, int(progress.get("duplicates", 0)))
+                prior_hashes = progress.get("processed_number_hashes", [])
+                stats.processed_number_hashes = set(
+                    item for item in prior_hashes if isinstance(item, str) and len(item) == 64
+                ) if isinstance(prior_hashes, list) else set()
                 prior_sites = progress.get("successful_websites", [])
                 stats.successful_websites = set(item for item in prior_sites if isinstance(item, str)) if isinstance(prior_sites, list) else set()
             else:
-                remote = _create_remote_job(client, job, base_url, headers, stats)
+                remote = _create_remote_job(client, job, base_url, headers, stats, execution=execution)
                 _checkpoint_progress(execution, remote, stats)
 
-            # A prior worker may have delivered the decision but lost its response.
-            # The same ID and Boolean are idempotent, so retry before reading SSE.
-            _deliver_pending_decision(client, execution, remote, headers, stats)
+            _migrate_pending_decision(client, execution, remote, headers, stats)
 
             def monitor_global_stop():
                 # MCP lanes may reach the global target while this thread is blocked
@@ -500,34 +690,39 @@ def run_business_discovery_lane(job: SearchJob, execution: SourceExecution) -> i
                     target_met = JobContact.objects.filter(search_job_id=job.pk).count() >= job.requested_phone_count
                     if not target_met and not _is_locally_cancelled(job.pk):
                         continue
-                    for attempt in range(3):
-                        try:
-                            _request_remote_stop(client, remote, headers, stats)
+                    if remote.get("stop_requested"):
+                        return
+                    if remote.get("stop_retry_disabled"):
+                        return
+                    retry_after = remote.get("stop_retry_after")
+                    if isinstance(retry_after, (int, float)) and retry_after > time.time():
+                        if stop_monitor.wait(min(retry_after - time.time(), 1.0)):
                             return
-                        except BusinessDiscoveryError as exc:
-                            logger.warning("Business Discovery stop request failed for job %s (%s)", job.pk, type(exc).__name__)
-                            if exc.status_code in {401, 403, 404} or attempt == 2:
-                                remote["stop_error"] = f"HTTP {exc.status_code}" if exc.status_code else type(exc).__name__
-                                stats.warning_count += 1
-                                return
-                            if stop_monitor.wait(0.5 * (attempt + 1)):
-                                return
+                        continue
+                    delay = _attempt_remote_stop(client, execution, remote, headers, stats, job.pk)
+                    if delay is None:
+                        return
+                    if delay < 0:
+                        return
+                    if stop_monitor.wait(delay):
+                        return
 
             monitor_thread = threading.Thread(target=monitor_global_stop, name=f"bd-stop-{job.pk}", daemon=True)
             monitor_thread.start()
 
+            if (_is_locally_cancelled(job.pk)
+                    or JobContact.objects.filter(search_job_id=job.pk).count() >= job.requested_phone_count):
+                _attempt_remote_stop(client, execution, remote, headers, stats, job.pk)
+
             last_event_id = str(remote.get("last_event_id") or "")
-            max_reconnects = settings.BUSINESS_DISCOVERY_MAX_RECONNECTS
             while not terminal_state:
-                if _is_locally_cancelled(job.pk) and not remote.get("stop_requested"):
-                    _request_remote_stop(client, remote, headers, stats)
-                    _checkpoint_progress(execution, remote, stats)
                 stream_headers = {**headers, "Accept": "text/event-stream"}
                 if last_event_id:
                     stream_headers["Last-Event-ID"] = last_event_id
                 try:
                     stats.request_count += 1
                     _checkpoint_progress(execution, remote, stats)
+                    persistence_retry = False
                     with client.stream("GET", remote["events"], headers=stream_headers) as response:
                         if response.status_code >= 400:
                             raise _api_error("event stream", response)
@@ -546,81 +741,86 @@ def run_business_discovery_lane(job: SearchJob, execution: SourceExecution) -> i
                                 _checkpoint_progress(execution, remote, stats, last_event_id)
                                 continue
                             event_type = event.event.strip().lower()
+                            remote["latest_event"] = _remote_diagnostics(data)
                             if event_type in {"job_completed", "job_failed", "job_stopped"}:
                                 remote["terminal_event"] = _remote_diagnostics(data)
                             if event_type == "warning":
                                 stats.warning_count += 1
-                            if event_type == "url_completed":
-                                records = data.get("results")
-                                if isinstance(records, list):
-                                    for record in records:
-                                        if not isinstance(record, dict):
-                                            stats.malformed_event_count += 1
-                                            continue
-                                        key = _site_key(record.get("website_url") or "")
+                            try:
+                                if event_type == "number_found":
+                                    record = data.get("result")
+                                    if isinstance(record, dict):
+                                        key = _site_key(record.get("website_url") or record.get("source_url") or "")
                                         if key:
                                             stats.successful_websites.add(key)
                                         _persist_website_result(job, record, stats)
-                                decision_id = data.get("decision_id")
-                                decision_url = _decision_api_url(base_url, remote, data)
-                                should_continue = (
-                                    not _is_locally_cancelled(job.pk)
-                                    and JobContact.objects.filter(search_job_id=job.pk).count() < job.requested_phone_count
-                                )
-                                remote["pending_decision"] = {
-                                    "decision_id": str(decision_id or ""),
-                                    "decision_url": decision_url,
-                                    "value": bool(should_continue),
-                                    "event_id": event.event_id,
-                                }
-                                # Persist the intended Boolean before network delivery;
-                                # do not advance Last-Event-ID until the POST succeeds.
-                                _checkpoint_progress(execution, remote, stats)
-                                _deliver_pending_decision(client, execution, remote, headers, stats)
+                                    else:
+                                        stats.malformed_event_count += 1
+                                elif event_type == "url_completed":
+                                    # Aggregate reconciliation data is idempotent
+                                    # against the incremental number_found events.
+                                    records = data.get("results")
+                                    if isinstance(records, list):
+                                        for record in records:
+                                            if not isinstance(record, dict):
+                                                stats.malformed_event_count += 1
+                                                continue
+                                            key = _site_key(record.get("website_url") or "")
+                                            if key:
+                                                stats.successful_websites.add(key)
+                                            _persist_website_result(job, record, stats)
+                                    if data.get("error"):
+                                        stats.warning_count += 1
+                            except DatabaseError:
+                                # Keep the prior event cursor so a reconnect replays
+                                # the record whose persistence did not commit.
+                                persistence_retry = True
+                                break
                             locally_cancelled = _is_locally_cancelled(job.pk)
-                            if ((locally_cancelled or JobContact.objects.filter(search_job_id=job.pk).count() >= job.requested_phone_count)
-                                    and not remote.get("stop_requested")
-                                    ):
-                                _request_remote_stop(client, remote, headers, stats)
+                            if (locally_cancelled
+                                    or JobContact.objects.filter(search_job_id=job.pk).count() >= job.requested_phone_count):
+                                _attempt_remote_stop(client, execution, remote, headers, stats, job.pk)
                             if event_type in {"job_completed", "job_failed", "job_stopped"}:
                                 terminal_state = {"job_completed": "completed", "job_failed": "failed", "job_stopped": "stopped"}[event_type]
-                            if event_type != "url_completed":
-                                last_event_id = event.event_id
-                                _checkpoint_progress(execution, remote, stats, last_event_id)
-                            else:
-                                last_event_id = str(remote.get("last_event_id") or last_event_id)
+                            last_event_id = event.event_id
+                            _checkpoint_progress(execution, remote, stats, last_event_id)
                             if terminal_state:
                                 break
                     if terminal_state:
                         break
-                    if _is_locally_cancelled(job.pk) and not remote.get("stop_requested"):
-                        _request_remote_stop(client, remote, headers, stats)
+                    if persistence_retry:
+                        stats.reconnect_count += 1
+                        _checkpoint_progress(execution, remote, stats)
+                        time.sleep(_retry_delay(stats.reconnect_count - 1))
+                        continue
                     # EOF without a terminal event: inspect the job, then resume from Last-Event-ID.
-                    status_payload = _json_request(
+                    status_payload = _retrying_json_request(
                         client, "GET", remote["status"], stage="job status", stats=stats,
+                        execution=execution, remote=remote,
                         headers={**headers, "Accept": "application/json"},
                     )
+                    remote["latest_status"] = _remote_diagnostics(status_payload)
+                    _checkpoint_progress(execution, remote, stats)
                     terminal_state = _status_value(status_payload)
                     if terminal_state in _TERMINAL_STATES:
                         break
                     terminal_state = ""
                 except BusinessDiscoveryError as exc:
-                    if exc.status_code in {401, 403, 429} or stats.reconnect_count >= max_reconnects:
+                    if not _is_retryable_error(exc):
                         raise
                     stats.reconnect_count += 1
                     _checkpoint_progress(execution, remote, stats)
                     terminal_state = ""
-                    time.sleep(min(0.25 * stats.reconnect_count, 1.0))
+                    time.sleep(_retry_delay(stats.reconnect_count - 1, exc))
                 except httpx.TransportError as exc:
-                    if stats.reconnect_count >= max_reconnects:
-                        raise BusinessDiscoveryError(f"Business Discovery event stream disconnected ({type(exc).__name__}); reconnect limit reached.") from None
                     stats.reconnect_count += 1
                     _checkpoint_progress(execution, remote, stats)
-                    time.sleep(min(0.25 * stats.reconnect_count, 1.0))
+                    time.sleep(_retry_delay(stats.reconnect_count - 1))
 
             # Fetch authoritative results even after job_failed so any completed websites are retained.
-            final_payload = _json_request(
+            final_payload = _retrying_json_request(
                 client, "GET", remote["result"], stage="final result", stats=stats,
+                execution=execution, remote=remote,
                 headers={**headers, "Accept": "application/json"},
             )
             remote["final_diagnostics"] = _remote_diagnostics(final_payload)

@@ -20,7 +20,7 @@
 - [x] بازبینی HTTP صفحهٔ job و خروجی‌ها: صفحه، JSON و Excel همگی status 200؛ JSON شامل ۶۷ نتیجه و فایل Excel امضای معتبر XLSX داشت.
 - [x] پاک‌کردن jobهای آزمایشی ناموفق/نویزدار؛ jobهای نهایی ۱۱ و ۱۲ در تاریخچهٔ حساب باقی ماندند.
 
-## New Update 8 reliability checks
+## New Update 8 reliability checks (historical; superseded by New Update 9 below)
 
 - [x] Switch Business Discovery web handling to v4 `url_completed`; post a raw JSON Boolean to the validated same-origin decision URL for successful, empty, and errored URLs.
 - [x] Persist decision ID, Boolean, URL, and event ID before POST; replay the same decision after transport failure and commit the SSE cursor only after acceptance.
@@ -29,3 +29,11 @@
 - [x] Resume map detail failures at the affected record and persist map search cursors before issuing a request.
 - [x] Show job/source cooldown times in job detail.
 - [ ] Live Business Discovery and MCP provider integration was not run as part of offline regression validation.
+
+## New Update 9: current Business Discovery integration
+
+- [x] Follow the current Business Discovery API schema v3; its independent job model version is not the API schema version.
+- [x] Persist `number_found` immediately and commit/replay SSE event cursors safely.
+- [x] Treat `url_completed` results as aggregate reconciliation data without posting approval decisions for API v3.
+- [x] Stop remote work through its stop endpoint after target completion or cancellation; keep memory pauses nonterminal.
+- [ ] Live Business Discovery integration was not run as part of offline regression validation. See [BUSINESS_DISCOVERY.md](BUSINESS_DISCOVERY.md).

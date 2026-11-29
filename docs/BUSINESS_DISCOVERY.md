@@ -1,10 +1,10 @@
-# Business Discovery v4
+# Business Discovery API v3
 
-The web lane connects to the separately deployed Business Discovery service. Info Extractor owns the global target because Neshan, Balad, Emalls, and web results contribute to one job.
+The web lane connects to the separately deployed Business Discovery service. Info Extractor owns the requested unique-mobile target shared by Neshan, Balad, Emalls, and web. Business Discovery always receives `count: null`; it must search until exhaustion or until Info asks it to stop.
 
 ## Configuration
 
-Set these values for Django and every Celery worker:
+Set these values for the Django web process and every Celery worker:
 
 ```dotenv
 BUSINESS_DISCOVERY_ENABLED=True
@@ -12,42 +12,41 @@ BUSINESS_DISCOVERY_BASE_URL=https://your-private-endpoint
 BUSINESS_DISCOVERY_API_KEY=your-private-token
 BUSINESS_DISCOVERY_CONNECT_TIMEOUT=10
 BUSINESS_DISCOVERY_READ_TIMEOUT=45
-BUSINESS_DISCOVERY_MAX_RECONNECTS=5
 ```
 
-The API key stays in deployment secrets or the ignored `.env`. Requests use Bearer authentication; credentials are not stored in checkpoints, diagnostics, or logs.
+The base URL is the service origin without `/v1`. The API key remains in deployment secrets or the ignored `.env`; it is sent as a Bearer token and is not written into checkpoints, diagnostics, or logs. The service sends heartbeat comments about every 15 seconds, so the read timeout must stay above that interval.
 
-## Job and URL approval flow
+## Create and resume a job
 
-Info Extractor sends `POST /v1/discover` with `keyword`, `province`, and `count: null`. The idempotency key is derived from the local SearchJob ID, so a worker restart resumes the same remote job. Returned events, status, result, stop, and per-URL decision URLs must match the configured origin.
+Info sends `POST /v1/discover` with the local job's keyword and location, `count: null`, and a deterministic `Idempotency-Key`. A worker retry therefore resolves to the same remote job. The API response uses `schema_version: 3`; the remote storage model's `job_model_version: 5` is a separate internal value. Returned event, status, result, and stop URLs are validated against the configured origin.
 
-For every `url_completed` SSE event, including empty results and crawl errors, the lane processes `data.results` and sends a raw JSON Boolean to the returned `decision_url`. It sends `true` while the shared unique-mobile target is unmet and the local job is active, otherwise `false`. The decision ID, URL, Boolean, and event ID are saved before sending. A lost response retries the same Boolean and ID; SSE `Last-Event-ID` advances only after delivery succeeds. A pending decision is replayed from its checkpoint after recovery. Legacy `url_results_found` is not used to count contacts.
+The remote job ID and last successfully processed SSE event ID are stored in `SourceExecution.checkpoint["business_discovery"]`. On reconnect, Info sends `Last-Event-ID`. Each event is persisted before its cursor is committed. Normalized phone hashes make repeated `number_found`, `url_completed`, and final-result records idempotent without storing phone collections in diagnostics.
 
-If a deployed v4 event includes `decision_id` but omits the redundant `decision_url`, the adapter constructs the documented `/v1/jobs/{job_id}/decisions/{decision_id}` route and applies the same origin validation. If both fields are missing, it reports that event field explicitly.
+## Automatic events and shared target
 
-SSE reconnects use the last committed event ID. When MCP reaches the target while the web lane is waiting, the stop monitor requests a remote graceful stop. The lane continues to a terminal event and reconciles the final result; all writes still pass through the exact target guard.
+The v3 service searches in batches and crawls candidate URLs sequentially without waiting for per-URL approval. It emits `number_found` as each new unique number is durably recorded remotely. Info reads the record from `data.result`, validates and normalizes its Iranian mobile, and passes it through `persist_job_contact()`. That shared database-backed function is the sole owner of local deduplication and exact target enforcement.
 
-## Empty web searches and diagnostics
+`url_completed` follows when a candidate finishes. Its `data.results` aggregate is processed idempotently for compatibility and reconciliation; it never triggers a Boolean decision on API v3. Empty results and crawl errors are valid completion events. The final result endpoint is fetched only after a terminal event or terminal status and is reconciled through the same persistence path.
 
-The web lane's `request_count` counts HTTP calls from Info Extractor to the Business Discovery API (job creation, event stream/reconnects, decisions, status, stop, and final result). It does **not** count the remote service's SearXNG HTTP requests. A low number in this UI therefore does not prove that SearXNG only received that many queries.
+When the global target is reached or the local user cancels, Info calls `POST /v1/jobs/{job_id}/stop`. HTTP `202` with `stop_requested: true` only acknowledges the stop request; Info continues reading SSE/status until a terminal state arrives. A `queued` status is nonterminal and means the remote job is waiting its turn. Heartbeat comments do not complete the job. Info preserves already received records and reconciles the final `/result` response. A target-triggered stop maps to the source `stopped` state; local cancellation maps to `cancelled`, and other stop reasons are retained in diagnostics.
 
-The adapter retains a bounded, allow-listed summary of the terminal SSE event and final response: completion reason, discovered/processed/successful page counts, query/batch counters when supplied, and up to ten warnings/errors. It never copies result rows or credentials into this diagnostic summary. When the remote job completes with no records, the source card explains whether no candidate websites were discovered or pages were crawled without a valid mobile number. A normal `search_exhausted` completion remains completed, but is no longer presented without an explanation.
+Temporary connection failures, HTTP `429`, and `5xx` responses retry with exponential backoff, honoring `Retry-After` when provided. Retries do not stop after a fixed reconnect count. `401`/`403` and other permanent client errors are treated as configuration/API errors. Stop-request retry state and the remote job ID are checkpointed independently of SSE reconnects, so a worker restart can resume tracking or repeat an unacknowledged stop safely.
 
-In the currently inspected `business-discovery` main branch, `JobManager._queries_for()` asks for up to 64 query variants, while `search_query_for_round()` currently generates only three distinct strings (base, phone-contact, and official-site variants). The resulting search space may therefore be much narrower than the 64-variant loop suggests. This is an external service search-strategy limitation; changing Info Extractor cannot add remote SearXNG queries. Increase and test the distinct query strategy in the Business Discovery repository, then deploy that service separately. The remote service currently does not report all SearXNG page requests in its public job summary, so detailed per-query search counts require an API-side change as well.
+## Legacy checkpoint handling
 
-## Shared target and completion
+Existing v4 checkpoints may contain `pending_decision`. A saved `true` means the old worker already persisted that URL's aggregate results, so Info clears the obsolete decision and commits its event cursor without posting a Boolean. A saved `false` is translated to the dedicated stop endpoint first; only after the stop succeeds does Info clear the pending decision and advance the cursor. If stop fails, the pending checkpoint remains available for retry. No database migration is needed.
 
-The target counts unique valid Iranian mobiles in `JobContact`, normalized to `09XXXXXXXXX`. Writes from all four lanes are serialized per job, recheck the current count inside a transaction, and reject a new contact after the requested number. Duplicate numbers remain deduplicated. Business and evidence records can still retain source context. A job completes successfully only at its requested count; otherwise it reports partial/failure when all sources are exhausted or permanently unavailable.
+No URL event sends a Boolean decision. A legacy pending `true` decision is retired with its cursor; a pending `false` is translated to the dedicated stop endpoint.
 
-## MCP cooldowns and recovery
+## Memory pressure and diagnostics
 
-Neshan, Balad, and Emalls run independently. A recoverable rate limit or temporary network error saves the current query/page/record/detail checkpoint and a cooldown. Other lanes continue. After the cooldown, Celery requeues the job and only due lanes; completed lanes stay completed. Repeated limits create repeated durable waits. Permanent configuration, authentication, and schema errors fail only their own lane.
+Business Discovery owns its soft Linux host/cgroup memory guard. A `paused_memory` stage or phase is nonterminal; Info keeps the lane active and continues waiting for SSE heartbeats or reconnects. Info does not implement a second memory guard.
 
-`SEARCH_PAGES_PER_BATCH` controls resumable page batch size, not a total page quota. Provider-declared page ranges remain authoritative; repeated pages are detected to avoid loops. Detail retries resume at the affected record. The periodic recovery task runs every 30 seconds and does not hold a worker during long cooldowns.
+The source diagnostics retain a bounded allow-list of stage/phase, batch and URL counts, query/search counters, retry and checkpoint times, warnings/errors, and memory-pause metrics. They do not retain authorization data or full result arrays. `request_count` counts HTTP requests from Info to Business Discovery only; SearXNG and Firecrawl requests happen inside the remote service.
 
 ## Validation and operations
 
-Run local regression tests without production discovery calls:
+Run the local tests without production discovery calls:
 
 ```bash
 python manage.py test leads
@@ -55,4 +54,4 @@ python manage.py check
 python manage.py makemigrations --check --dry-run
 ```
 
-Apply database updates with `python manage.py migrate`, then run both the web process and Celery worker/beat with matching settings. If using `filesystem://` as the Celery broker, start the worker separately.
+Use the same configuration for the web process and Celery workers. If using `filesystem://` as the broker, run a separate Celery worker. No database migration is required for this API update.
